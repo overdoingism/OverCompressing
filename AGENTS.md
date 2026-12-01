@@ -4,6 +4,12 @@ Notes for coding agents (and people) working on OverCompressing: how to build an
 and the decisions not to undo. What the tool does and how to use it: [README](README.md),
 [docs/usage.md](docs/usage.md).
 
+## Status
+
+The pinned versions are those of October 2026: python-build-standalone 20261001 (CPython 3.13.16), numpy 2.5.4,
+zstandard 0.25.0. python-build-standalone 20261021 (CPython 3.13.17) was not taken. Bump them (Contracts, below)
+before further work.
+
 ## The project
 
 A lossless archiver for open-weight model files (safetensors, GGUF, anything else in a model folder): every file is

@@ -26,4 +26,4 @@ and SHA-256 hashes into a portable copy, with their own license files.
 | [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | MIT | The block layouts of its quantized GGUF types, and the arithmetic of Q8_0 quantization, which the quant codec reproduces in NumPy. No code of it is used. |
 | Asymmetric Numeral Systems — Jarek Duda ([arXiv:0902.0271](https://arxiv.org/abs/0902.0271), [arXiv:1311.2540](https://arxiv.org/abs/1311.2540)) | paper | Entropy coding behind ans16. |
 | [DFloat11](https://github.com/LeanModels/DFloat11) | Apache-2.0 | Evaluated, not used (needs a CUDA GPU to decompress). |
-| [constriction](https://github.com/bamler-lab/constriction) | MIT OR Apache-2.0 OR BSL-1.0 | Used only by the early experiment `dev/ans16_delta.py`. |
+| [constriction](https://github.com/bamler-lab/constriction) | MIT OR Apache-2.0 OR BSL-1.0 | Used only by an early prototype of the delta coder, since removed (`dev/ans16_delta.py`, in the history up to 5277b47). |

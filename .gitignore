@@ -1,6 +1,5 @@
-# Data: downloaded models, the archive itself, scratch space
+# Data: downloaded models for testing, scratch space
 models/
-archive/
 out/
 tmp/
 
