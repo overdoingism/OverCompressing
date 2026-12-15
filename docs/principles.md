@@ -46,7 +46,7 @@ On a plane holding the exponents alone, the LZ matching of a general compressor 
 levels is 3–4 points worse than plain Huffman coding). On the rotated planes, whose bits are less skewed, zstd level 1
 comes within 0.07 points on Qwen2.5-0.5B and codes and decodes faster, so it is the default; where it falls short, as on
 XOR deltas (53.2 % against 51.4 %), the plane goes to Huffman coding. ZipNN's own code is not used: the byte
-planes are a few NumPy bit operations, and zlib and zstd do the coding, so the tool has no compiled code of its own
+planes are a few NumPy bit operations, and zlib and zstd do the coding, so the tool needs no compiled code of its own
 ([benchmarks](benchmarks.md#byte-planes-against-zipnn-format-4) compare the two). The gains beyond this come from
 families of models.
 

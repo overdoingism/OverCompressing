@@ -1,4 +1,5 @@
-"""Round-trip tests for the ans16 coder in llm_archive.py.
+"""Round-trip tests for the ans16 coder in llm_archive.py. Where the optional C decoder is built (ans16_native.c)
+and not turned off (OC_NATIVE=0), everything is decoded by it and by NumPy, and the two must agree.
 
 Usage: python -I test_ans16.py [<base.safetensors> <target.safetensors>]
 """
@@ -8,6 +9,7 @@ import os
 import struct
 import sys
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np  # noqa: E402
@@ -16,6 +18,25 @@ import llm_archive as la  # noqa: E402
 
 rng = np.random.default_rng(1234)
 failures = 0
+C_LIBRARY = la.native_ans16()
+print(f"ans16 decoder: {la.NATIVE['state']}")
+
+
+def both(decode, *args):
+    """What decode(*args) gives, as ("weights", bytes) or ("refused", the error's type). With the C library in use,
+    NumPy must give the same; if it does not, that counts as a failure, and NumPy's answer is the one returned."""
+    global failures
+    answers = []
+    for native in (None, False) if C_LIBRARY else (None,):
+        try:
+            out = decode(*args, native=native)
+            answers.append(("weights", out.dtype.str + out.tobytes().hex() if out.size < 64 else (out.dtype.str, out.size, zlib.crc32(out.tobytes()))))
+        except Exception as e:
+            answers.append(("refused", type(e).__name__))
+    if len(set(answers)) > 1:
+        failures += 1
+        print(f"  FAIL the C decoder and NumPy disagree: {answers[0][0]} against {answers[1][0]}")
+    return answers[-1]
 
 
 def bf16(values):
@@ -25,6 +46,7 @@ def bf16(values):
 def check(name, base, target, dtype="BF16", **kw):
     global failures
     payload = la.ans16_encode(base, target, dtype, **kw)
+    both(la.ans16_decode, base, payload, dtype)
     out = la.ans16_decode(base, payload, dtype)
     ok = out.dtype == np.uint16 and np.array_equal(out, target)
     failures += not ok
@@ -52,6 +74,7 @@ print("prefix decode (used to sample archived models)")
 target = bf16(w + rng.standard_normal(w.size) * 1e-4)
 payload = la.ans16_encode(base, target, "BF16")
 for stop in (1, 73, 4096, 150_001, base.size - 1, base.size):
+    both(la.ans16_decode, base, payload, "BF16", stop)
     out = la.ans16_decode(base, payload, "BF16", stop)
     ok = out.dtype == np.uint16 and np.array_equal(out, target[:stop])
     failures += not ok
@@ -104,6 +127,70 @@ try:
     print("  FAIL wrong-size base accepted")
 except ValueError:
     print("  ok   wrong-size base rejected")
+
+if C_LIBRARY:
+    print("the C decoder against NumPy")
+    before = failures
+    target = bf16(w * 1.01)
+    whole = bytes(payload)
+    for _ in range(300):  # damage anywhere: the same weights, or the same refusal
+        bad = bytearray(whole)
+        for where in rng.integers(0, len(bad), int(rng.integers(1, 4))):
+            bad[where] ^= 1 << int(rng.integers(0, 8))
+        both(la.ans16_decode, base, bytes(bad), "BF16")
+        both(la.ans16_decode, base, bytes(bad), "BF16", 5000)
+    for cut in (len(whole) - 1, len(whole) - 4, len(whole) - 4000, la.ANS16_HEAD.size + 40):
+        both(la.ans16_decode, base, whole[:cut], "BF16")
+    other = base.copy()
+    other[::3] ^= np.uint16(0x0180)  # other exponents: other contexts, or the same ones for other weights
+    both(la.ans16_decode, other, whole, "BF16")
+    print(f"  {'ok  ' if failures == before else 'FAIL'} 300 damaged payloads, cut ones and another base: the same weights or the same refusal")
+    before = failures
+    rows, cols = 300, 1000
+    direction = rng.standard_normal(rows)
+    direction /= np.linalg.norm(direction)
+    matrix = w.reshape(rows, cols)
+    edited = bf16((matrix - np.outer(direction, direction @ matrix)).reshape(-1))
+    coded = la.rank1_encode(base, edited, "BF16", cols, la.ans16_encode(base, edited, "BF16"))
+    for stop in (None, 1234):
+        for exact in (False, True):
+            both(la.rank1_decode, base, coded, "BF16", stop, exact)
+    ok = coded is not None and failures == before and np.array_equal(la.rank1_decode(base, coded, "BF16"), edited)
+    failures += not ok and failures == before
+    print(f"  {'ok  ' if ok else 'FAIL'} a rank1 region, whole and a prefix, fast and exact")
+
+    crc, state = zlib.crc32(target.tobytes()), la.NATIVE["state"]
+
+    def erring(answer):
+        """A library whose decoder flips a bit of what it decodes (answer None), or refuses everything (answer 1)."""
+        import ctypes
+
+        def decode(*args):
+            if answer is None:
+                code = C_LIBRARY.oc_ans16_decode(*args)
+                ctypes.c_uint16.from_address(args[16]).value ^= 1
+                return code
+            return answer
+        return type("Erring", (), {"oc_ans16_exponents": C_LIBRARY.oc_ans16_exponents, "oc_ans16_decode": staticmethod(decode)})
+
+    for what, answer in (("gives other weights", None), ("refuses a sound payload", 1)):
+        la.NATIVE["decode"] = erring(answer)
+        chunk = la.ans16_region(la.CODEC_ANS16, base, whole, "BF16", crc)
+        ok = chunk == target.tobytes() and la.native_ans16() is None and "erred" in la.NATIVE["state"]
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'FAIL'} a library that {what}: the region comes out right by NumPy, and it is not used again")
+        la.NATIVE["decode"], la.NATIVE["state"] = C_LIBRARY, state
+    bad = bytearray(whole)
+    bad[len(bad) // 2] ^= 0x40
+    try:
+        chunk = la.ans16_region(la.CODEC_ANS16, base, bytes(bad), "BF16", crc)
+    except ValueError:
+        chunk = b""
+    ok = chunk != target.tobytes() and la.native_ans16() is C_LIBRARY
+    failures += not ok
+    print(f"  {'ok  ' if ok else 'FAIL'} a payload that is damaged: no blame on the library, which stays in use")
+else:
+    print("the C decoder against NumPy\n  skip (no C decoder in use: build ans16_native.c beside llm_archive.py to test it)")
 
 if len(sys.argv) == 3:
     print("real tensors")

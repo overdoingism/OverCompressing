@@ -13,3 +13,7 @@ cpython-*-install_only*.tar.gz
 
 # Claude's working notes for this checkout: not part of the project (AGENTS.md is)
 CLAUDE.md
+
+# The optional C decoder, as built from tools/ans16_native.c (the source is the project's; what it builds is not)
+tools/ans16_native.*
+!tools/ans16_native.c

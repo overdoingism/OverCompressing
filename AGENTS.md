@@ -16,12 +16,13 @@ A lossless archiver for open-weight model files (safetensors, GGUF, anything els
 restored bit for bit and checked against its SHA-256. Float tensors are coded as byte planes; quantized tensors,
 metadata and text go to zstd; a fine-tune is stored as a delta against its base (`ans16`, a context-modelled rANS
 coder in NumPy, or XOR), a quantized GGUF as what its float parent does not predict (`--no-quant` to turn it off), an
-abliterated model as a rank-1 change of its base (`--no-rank1`). Python 3.13 with NumPy and zstandard only: no compiled code of its own, no PyTorch.
+abliterated model as a rank-1 change of its base (`--no-rank1`). Python 3.13 with NumPy and zstandard only: it needs no compiled code of its own, and no PyTorch. One C file is optional (`tools/ans16_native.c`, source only): built beside the tool, it decodes ans16 several times faster, to the same bytes.
 
 | path | what |
 |---|---|
-| `tools/llm_archive.py` | the whole tool: CLI (`init`, `pack`, `list`, `verify`, `restore`, `remove`, `rename`, `name`, `rebase`, `export`), codecs, format, safety |
+| `tools/llm_archive.py` | the whole tool: CLI (`init`, `pack`, `list`, `verify`, `restore`, `cat`, `remove`, `rename`, `name`, `rebase`, `export`), `open_model` for programs that read by ranges, codecs, format, safety |
 | `tools/llm_archive_gui.py` | the Tkinter window; reads in-process, runs the CLI in a child process for every change |
+| `tools/ans16_native.c` | optional: the inner loops of the ans16 decoder in C99, one file, no dependencies; whoever wants the speed builds it (the commands are in its first lines), nothing is built or shipped by the project |
 | `tools/ARCHIVE_FORMAT.md` | the on-disk format, byte by byte (enough to restore by hand) |
 | `tools/test_ans16.py`, `tools/test_formats.py` | the test suites |
 | `requirements.txt`, `requirements-*.lock` | numpy and zstandard; pinned and hash-checked per platform for the portable copy |
@@ -42,12 +43,14 @@ SHA-256 of the original and shared by every model that has it; a **manifest** is
 
 ```bash
 python -I tools/test_ans16.py
-python -I tools/test_formats.py <scratch_dir>   # several minutes, about 500 checks
+python -I tools/test_formats.py <scratch_dir>   # over ten minutes, about 560 checks
 ```
 
+- Where `tools/ans16_native.c` is built, run both suites with it and with `OC_NATIVE=0`: `test_ans16.py` then also
+  compares the two decoders.
 - Speed changes are measured on real models before and after, per step, not only in total: `docs/benchmarks.md`.
 - A script that drives `llm_archive` in-process and starts its worker processes needs `if __name__ == "__main__"`
-  (spawn on Windows, a fork server elsewhere import it again).
+  (spawn on Windows, a fork server elsewhere import it again). Reading by ranges (`open_model`) starts none.
 
 ## Rules the code keeps
 
@@ -62,6 +65,15 @@ python -I tools/test_formats.py <scratch_dir>   # several minutes, about 500 che
   Bad input is a refusal with a clear message, never a traceback; a JSON value is checked for its type before it is
   used as a key.
 - Damage is detected (SHA-256 per blob and per file, CRC per region), not repaired: the format carries no repair data.
+- The C decoder is optional and never trusted beyond what is checked: it gets only what `ans16_decode` has validated
+  (it allocates nothing), must decode a sample as NumPy does when it loads, and a region it gets wrong by the CRC is
+  decoded again by NumPy (`ans16_region`), after which it is not used. NumPy stays the reference: every change to
+  ans16 is made there first, and `NATIVE_API` / `oc_ans16_version` are raised together. Only decoding has a C path.
+- Reading by ranges (`cat`, `open_model`) hashes no blob first: structure from the headers, then each decoded region
+  by its CRC, decoded whole. It may be done by several threads at once (the caches of headers and decoded regions
+  are locked; a thread decoding a region waits for nothing else; ans16, rank1 and quant regions are decoded one at
+  a time, since threads at them only slow one another: `docs/benchmarks.md`), and a reader holds the shared lock
+  while open.
 
 ## Contracts
 
@@ -69,6 +81,10 @@ python -I tools/test_formats.py <scratch_dir>   # several minutes, about 500 che
 - `--json`: every stdout line is a JSON object; a failure ends with `{"event": "error", "code", "text"}` and exit code 1.
   The codes (`exists`, `name_taken`, `busy`, `no_room`, `damaged`, `inexact`, `cancelled`, `other`) are the contract, the text is
   for people; programs, the window included, decide by the code. A command line that does not parse exits 2.
+  `cat` alone writes a file's bytes to stdout, and every line, the error event too, to stderr.
+- For programs (since CLI 0.8, `docs/usage.md`): `cat`, `open_model` (`lock`, `threads`), the reader's `files`,
+  `read`, `close`, `name` and `threads`, `ReadError` and its codes. A change to any of them is named in the release's notes; every other name in
+  `llm_archive.py` may change with any version.
 - A user-facing change goes into both halves of `docs/usage.md` (English and Chinese).
 - Versions are pinned (python-build-standalone in the build guides, numpy and zstandard in the lock files) and bumped
   on purpose: new hashes, the Windows guide followed as written, both suites run; the Linux guide's glibc minimum is

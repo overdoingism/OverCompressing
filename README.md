@@ -57,7 +57,8 @@ stands alone (42.0 %).
 - **Per tensor.** safetensors and GGUF files are parsed. Float tensors are grouped into byte planes (the
   byte-grouping idea of [ZipNN](https://github.com/zipnn/zipnn), here with the top 16 bits of BF16 and F32 weights
   rotated first) and coded with zstd, or zlib's Huffman coding where that saves enough; quantized tensors and metadata
-  go to zstd. The whole tool is Python on NumPy, zlib and zstd: no compiled code of its own, no PyTorch.
+  go to zstd. The whole tool is Python on NumPy, zlib and zstd: it needs no compiled code of its own, and no PyTorch (one
+  C file, optional and given as source, makes deltas several times faster to decode: build it if you want that).
 - **Deltas with the base as predictor.** A fine-tune is stored as residuals against its base, coded by **ans16**, a
   context-modelled rANS coder written for this project. No neural network is trained: the base model *is* the
   predictor.
@@ -110,7 +111,10 @@ Two forms of a pack:
 - **Pack folder (`ocpack.json`, `models/`, `blobs/`): for upkeep.** Add, re-pack, remove, rename or rebase models one
   change at a time.
 - **Pack file (`.oczip`, the same tree in one ZIP file): for cold storage.** Made by `pack` or `export`, written once;
-  copy it, shelve it. `list`, `verify` and `restore` read it as it is.
+  copy it, shelve it. `list`, `verify`, `restore` and `cat` read it as it is.
+
+A file, or any range of its bytes, can be read straight from a pack without restoring it: `cat` on the command line,
+`open_model` from Python (a server answering Range requests decodes only the regions a request touches).
 
 A pack folder appears when you first pack into it, or beforehand with `init <folder> [--name NAME]`. The name is only
 ever shown; without one, a pack is shown by a short id.
@@ -160,7 +164,7 @@ without this tool: **[tools/ARCHIVE_FORMAT.md](tools/ARCHIVE_FORMAT.md)**.
 ## Repository layout / 目錄結構
 
 ```
-tools/llm_archive.py       the archiver (init / pack / list / verify / restore / remove / rename / name / rebase / export)
+tools/llm_archive.py       the archiver (init / pack / list / verify / restore / cat / remove / rename / name / rebase / export)
 tools/llm_archive_gui.py   a small window (Tkinter): a pack as the list of its models, and the actions above
 tools/ARCHIVE_FORMAT.md    format specification
 tools/compare_tensors.py   how well a fine-tune lines up with a base

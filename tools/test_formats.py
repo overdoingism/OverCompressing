@@ -1478,8 +1478,13 @@ def check_output():
     root = os.path.join(scratch, "output")
     shutil.rmtree(root, ignore_errors=True)
     code, out = tool("--version")
-    ok = code == 0 and out.startswith("OverCompressing CLI 0.") and out.rstrip().endswith("format 5")
+    lines = out.splitlines()
+    ok = code == 0 and len(lines) == 2 and lines[0].startswith("OverCompressing CLI 0.") and lines[0].endswith("format 5")
     expect("--version: the tool's version (and build, where it can tell) and the format it writes", ok, out[-200:])
+    code2, out2 = tool("--version", env={"OC_NATIVE": "0"})
+    ok = ok and lines[1].startswith(("ans16 decoder: NumPy", "ans16 decoder: C (ans16_native.")) and code2 == 0 \
+        and out2.splitlines()[1:] == ["ans16 decoder: NumPy (OC_NATIVE=0)"]
+    expect("... and what decodes ans16: NumPy, or the C library if it is built; OC_NATIVE=0 is NumPy", ok, (out + out2)[-200:])
     kit = os.path.join(scratch, "output-kit-tools")
     shutil.rmtree(kit, ignore_errors=True)
     os.makedirs(kit)
@@ -2944,6 +2949,353 @@ def check_delta(name, base_dtype, target_dtype, base_rows=2000, target_rows=None
           f"coded against base {delta_bytes / size * 100:5.1f}%")
 
 
+def cat(*argv, patch=None):
+    """(exit code, stdout as bytes, stderr as text) of "llm_archive.py cat" with these arguments, started after the
+    Python statement(s) `patch` (on module la) if given."""
+    command = ["-c", script_for(patch, ["cat", *argv])] if patch else [os.path.join(TOOL_DIR, "llm_archive.py"), "cat", *argv]
+    run = subprocess.run([sys.executable, "-I", *command], capture_output=True)
+    return run.returncode, run.stdout, run.stderr.decode("utf-8", "replace")
+
+
+def check_reading():
+    """cat and open_model: every kind of stored file read by ranges against its original bytes, whole files by their
+    SHA-256, from several threads at once; what is refused; what a busy, a damaged or an inexact pack answers; and
+    that cat's standard output holds the file's bytes and nothing else."""
+    import contextlib
+    import hashlib
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+    print("reading ranges (cat, open_model)")
+    root = os.path.join(scratch, "reading")
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    pick = np.random.default_rng(11)
+    rows, cols = 700, 1000  # 1.4 MB as BF16: two regions each with --chunk-mib 1
+    a = {f"a.w{i}": (rng.standard_normal(rows * cols) * 0.02).astype(np.float32) for i in range(2)}
+    tuned = {n: w + (rng.standard_normal(w.size) * 2e-3).astype(np.float32) for n, w in a.items()}
+    tuned2 = {n: w + (rng.standard_normal(w.size) * 1e-3).astype(np.float32) for n, w in tuned.items()}
+    other = {n: w + (rng.standard_normal(w.size) * 2e-3).astype(np.float32) for n, w in a.items()}
+    fp8 = rng.integers(0, 256, 300_000, dtype=np.uint8)
+    fp8[fp8 & 0x7F > 0x60] = 0x38
+    norm = ("F32", [64], weights(64, np.float32).tobytes())
+    layers = {f"model.layers.{i}.mlp.weight": (rng.standard_normal(200 * 1000) * 0.02).astype(np.float32) for i in range(3)}
+    edited = {n: abliterate(w, 200, 1000) for n, w in layers.items()}
+    blocks = {f"blk.{i}.w.weight": (rng.standard_normal(64 * 1024) * 0.02).astype(np.float32) for i in range(3)}
+
+    def st(tensors, **more):
+        return lambda path: write_safetensors(path, {**{n: ("BF16", [w.size // 1000, 1000], bf(w)) for n, w in tensors.items()}, **more})
+
+    def gguf(kind, dtype=None):
+        def write(path):
+            code = (lambda w: quantize(w.reshape(-1, la.QUANT_BLOCKS[dtype][0]), dtype, 0.005)) if dtype else bf
+            write_gguf(path, {n: (kind, [64, 1024], code(w)) for n, w in blocks.items()})
+        return write
+
+    sources = [  # (model, file, how it is written, pack options, what its method must name, a codec its frames must hold)
+        ("t/base", "model.safetensors", st(a, n=norm, f8=("F8_E4M3", [300, 1000], fp8.tobytes())), [], "safetensors", la.CODEC_PLANES),
+        ("t/tune", "model.safetensors", st(tuned, n=norm), ["--base", "t/base"], "ans16", la.CODEC_ANS16),
+        ("t/tune2", "model.safetensors", st(tuned2, n=norm), ["--base", "t/tune"], "ans16", la.CODEC_ANS16),
+        ("t/xor", "model.safetensors", st(other, n=norm), ["--base", "t/base", "--delta-codec", "xor"], "xor", la.CODEC_PLANES),
+        ("r/base", "model.safetensors", st(layers), ["--no-base"], "safetensors", la.CODEC_PLANES),
+        ("r/edited", "model.safetensors", st(edited), ["--base", "r/base"], "ans16", la.CODEC_RANK1),
+        ("q/float", "m.bf16.gguf", gguf(30), ["--no-base"], "gguf", la.CODEC_PLANES),
+        ("q/Q8_0", "m.q8.gguf", gguf(8, la.Q8_0), [], "quant", la.CODEC_QUANT),
+        ("q/Q4_K", "m.q4.gguf", gguf(12, la.Q4_K), [], "quant", la.CODEC_QUANT),
+    ]
+    archive, original = os.path.join(root, "pack"), {}
+    extra = {"config.json": json.dumps({f"key_{i}": i for i in range(20_000)}).encode(), "empty.bin": b"",
+             "notes.bin": rng.integers(0, 256, 3000, dtype=np.uint8).tobytes()}
+    built = []
+    for model, file, write, options, method, codec in sources:
+        folder = make_folder(os.path.join(root, "src", model.replace("/", "_")), extra if model == "t/base" else {})
+        os.makedirs(folder, exist_ok=True)
+        write(os.path.join(folder, file))
+        for rel, data in files_of(folder).items():
+            original[model, rel] = data
+        code, out = pack(folder, archive, model, "--chunk-mib", "1", *options)
+        if code:
+            built.append(f"{model}: {out[-200:]}")
+            continue
+        la.forget_cached_reads()
+        p = la.open_pack(archive)
+        sha = entry(archive, model, file)["sha256"]
+        frames = {fr[0] & ~la.STANDALONE for fr in la.container_index(p.blob_span(sha))[1]}
+        if method not in la.blob_info(p, sha)["method"] or codec not in frames:
+            built.append(f"{model}: stored as {la.blob_info(p, sha)['method']}, codecs {sorted(frames)}")
+    la.forget_cached_reads()
+    expect("a pack with a file of every kind: planes, zstd, raw, ans16 (and one on another), xor, rank1, quant", not built, "; ".join(built))
+
+    def regions_of(model, file):
+        p = la.open_pack(archive)
+        return la.container_index(p.blob_span(entry(archive, model, file)["sha256"]))[0]["regions"]
+
+    def ranges(n, offsets, count):
+        fixed = [(0, 1), (n - 1, 1), (0, n), (n // 2, n)] + [(max(o - 3, 0), 7) for o in offsets[1:]]
+        lengths = pick.choice([1, 2, 4096, 70_000, 1_500_000], count)
+        return fixed + [(int(s), int(length)) for s, length in zip(pick.integers(0, n, count), lengths)]
+
+    readers = {model: la.open_model(archive, model) for model in dict.fromkeys(m for m, _ in original)}
+    room = la.FRAME_CACHE_BYTES
+    try:
+        expect("files() is the manifest's list: path, size and SHA-256",
+               all(r.files() == [{k: e[k] for k in ("path", "size", "sha256")} for e in models(archive)[m]["files"]] for m, r in readers.items()))
+        la.FRAME_CACHE_BYTES = 1  # nothing kept but the region last decoded: every read decodes
+        for (model, file), data in original.items():
+            r, n = readers[model], len(data)
+            if not n:
+                expect(f"{model} {file}: an empty file reads as nothing", r.read(file) == b"" and r.read(file, 0, 10) == b"")
+                continue
+            offsets = [x["offset"] for x in regions_of(model, file)]
+            bad = [s for s in ranges(n, offsets, 12) if r.read(file, *s) != data[s[0]:s[0] + s[1]]]
+            expect(f"{model} {file}: ranges read cold, across every region's edge ({len(offsets)} regions)", not bad, f"wrong bytes for {bad[:4]}" if bad else "")
+        la.FRAME_CACHE_BYTES = room
+        la.forget_cached_reads()
+        for (model, file), data in original.items():
+            r, n = readers[model], len(data)
+            if n:
+                bad = [s for s in ranges(n, [], 1000) if r.read(file, *s) != data[s[0]:s[0] + s[1]]]
+                expect(f"{model} {file}: 1000 ranges anywhere", not bad, f"wrong bytes for {bad[:4]}" if bad else "")
+                h = hashlib.sha256()
+                for at in range(0, n, 300_000):
+                    h.update(r.read(file, at, 300_000))
+                expect("  and read from end to end it has the manifest's SHA-256", h.hexdigest() == entry(archive, model, file)["sha256"])
+
+        r, file, data = readers["t/tune2"], "model.safetensors", original["t/tune2", "model.safetensors"]
+        spots = [(int(s), 200_000) for s in pick.integers(0, len(data) - 200_000, 8)]
+        la.forget_cached_reads()
+        with ThreadPoolExecutor(8) as threads:
+            got = list(threads.map(lambda s: r.read(file, *s), spots))
+        expect("eight threads read different ranges of one file at once", got == [data[s:s + n] for s, n in spots])
+        decode, calls = la.ans16_decode, []
+
+        def counted(*args, **kwargs):
+            calls.append(1)
+            return decode(*args, **kwargs)
+        la.ans16_decode = counted
+        try:
+            spot = len(data) - 5000
+            la.forget_cached_reads()
+            alone = r.read(file, spot, 100)
+            once = len(calls)
+            calls.clear()
+            la.forget_cached_reads()
+            with ThreadPoolExecutor(8) as threads:
+                got = list(threads.map(lambda _: r.read(file, spot, 100), range(8)))
+            expect(f"eight threads wanting one region: it is decoded once ({once} decodings, its base's among them)",
+                   once and len(calls) == once and got == [alone] * 8 and alone == data[spot:spot + 100], "" if len(calls) == once else f"{len(calls)} decodings")
+        finally:
+            la.ans16_decode = decode
+
+        inner, guard, at_once = la.decode_payload, threading.Lock(), [0, 0]
+
+        def watched(*args):
+            with guard:
+                at_once[0] += 1
+                at_once[1] = max(at_once)
+            try:
+                time.sleep(0.05)
+                return inner(*args)
+            finally:
+                with guard:
+                    at_once[0] -= 1
+        plain = original["t/base", "model.safetensors"]
+        spots = [(int(s), 100_000) for s in np.linspace(0, len(plain) - 100_000, 8)]
+        la.decode_payload = watched
+        try:
+            la.forget_cached_reads()
+            with la.open_model(archive, "t/base", threads=2) as limited, ThreadPoolExecutor(8) as threads:
+                got = list(threads.map(lambda s: limited.read("model.safetensors", *s), spots))
+        finally:
+            la.decode_payload = inner
+        expect("threads=2: of eight callers, never more than two decode a region at once", at_once[1] == 2 and limited.threads == 2
+               and got == [plain[s:s + n] for s, n in spots], "" if at_once[1] == 2 else f"{at_once[1]} at once")
+        with la.open_model(archive, "t/base") as usual:
+            expect("without it: four at most, fewer with fewer CPUs or a lower OC_WORKERS", usual.threads == la.read_workers() <= 4)
+
+        n = len(data)
+        expect("a read past the end is cut at the end; from the end on, nothing", r.read(file, n - 3, 100) == data[-3:] and r.read(file, n, 5) == b""
+               and r.read(file, n + 9) == b"" and r.read(file, n - 9) == data[-9:] and r.read(file, 5, 0) == b"")
+        refused = []
+        for what, call, error in (("a file the model has not", lambda: r.read("nope.bin"), LookupError),
+                                  ("a negative start", lambda: r.read(file, -1, 5), ValueError),
+                                  ("a negative length", lambda: r.read(file, 0, -5), ValueError),
+                                  ("a start that is no whole number", lambda: r.read(file, 1.5, 5), ValueError),
+                                  ("a model the pack has not", lambda: la.open_model(archive, "t/none"), LookupError),
+                                  ("no thread to decode with", lambda: la.open_model(archive, "t/base", threads=0), ValueError),
+                                  ("a folder that is no pack", lambda: la.open_model(os.path.join(root, "src"), "t/base"), la.ReadError)):
+            try:
+                call()
+                refused.append(what)
+            except error as e:
+                if error is la.ReadError and e.code != "other":
+                    refused.append(what)
+        expect("refused, each with its own error: a file or model that is not there, a bad start or length, no pack", not refused, ", ".join(refused))
+        with la.open_model(archive, "t__tune") as by_stem:
+            expect("a model is found by its manifest's file name too", by_stem.name == "t/tune" and by_stem.read("model.safetensors", 0, 8) == original["t/tune", "model.safetensors"][:8])
+
+        code, out = tool("rename", archive, "t/xor", "t/xor2", "--json")
+        code2, out2 = tool("list", archive)
+        expect("while a reader is open the pack folder cannot be changed (busy), and can be read", code != 0 and error_code(out) == "busy" and code2 == 0, "" if code2 == 0 and error_code(out) == "busy" else (out + out2)[-300:])
+    finally:
+        la.FRAME_CACHE_BYTES = room
+        for r in readers.values():
+            r.close()
+    try:
+        r.read(file, 0, 1)
+        closed = False
+    except ValueError:
+        closed = True
+    code, out = tool("rename", archive, "t/xor", "t/xor2")
+    code2, out2 = tool("rename", archive, "t/xor2", "t/xor")
+    expect("closed, a reader reads no more, and the pack folder can be changed again", closed and code == 0 == code2, "" if code == 0 == code2 else (out + out2)[-300:])
+    held = la.take_lock(archive, exclusive=True)
+    try:
+        try:
+            la.open_model(archive, "t/base").close()
+            answer = "opened"
+        except la.ReadError as e:
+            answer = e.code
+        with la.open_model(archive, "t/base", lock=False) as unlocked:
+            expect("a pack folder being changed cannot be opened (busy), but for lock=False", answer == "busy" and unlocked.read("notes.bin") == extra["notes.bin"], "" if answer == "busy" else answer)
+    finally:
+        os.close(held)
+
+    print("  cat")
+    plain, delta = original["t/base", "model.safetensors"], original["t/tune2", "model.safetensors"]
+    code, out, err = cat(archive, "t/base", "model.safetensors")
+    expect("a whole file: its bytes on standard output, nothing on standard error", code == 0 and out == plain and err == "", err[-300:])
+    code, out, err = cat(archive, "t/tune2", "model.safetensors")
+    expect("a whole file coded against another, that one against a third", code == 0 and out == delta, err[-300:])
+    edge = regions_of("t/tune2", "model.safetensors")[2]["offset"]
+    n, bad = len(delta), []
+    for given, want in (("10-19", delta[10:20]), ("0-0", delta[:1]), (f"{n - 100}-", delta[-100:]), ("-7", delta[-7:]), (f"{n - 2}-{n + 50}", delta[-2:]),
+                        (f"{edge - 5}-{edge + 5}", delta[edge - 5:edge + 6]), (f"-{n + 5}", delta)):
+        code, out, err = cat(archive, "t/tune2", "model.safetensors", "--range=" + given)
+        if code != 0 or out != want or err:
+            bad.append(given)
+    expect("--range START-END, START- and -N, as HTTP counts them, cut at the file's end", not bad, str(bad) if bad else "")
+    bad = []
+    for model, file in (("q/Q4_K", "m.q4.gguf"), ("r/edited", "model.safetensors"), ("t/xor", "model.safetensors"), ("t/base", "config.json")):
+        data = original[model, file]
+        code, out, err = cat(archive, model, file, "--range", f"{len(data) // 2}-{len(data) // 2 + 49_999}")
+        code2, out2, err2 = cat(archive, model, file)
+        if code or code2 or out != data[len(data) // 2:len(data) // 2 + 50_000] or out2 != data:
+            bad.append(model)
+    expect("a range and the whole of a quant, a rank1, an xor and a text file", not bad, str(bad) if bad else "")
+    code, out, err = cat(archive, "t/base", "empty.bin")
+    code2, out2, err2 = cat(archive, "t/base", "empty.bin", "--range", "0-0")
+    expect("an empty file is nothing, and has no byte to name", code == 0 and out == b"" and code2 != 0 and out2 == b"" and clean(err2), "" if code == 0 and code2 != 0 else err + err2)
+    bad = []
+    for what, argv in (("no range", ["--range", "abc"]), ("one number", ["--range", "5"]), ("backwards", ["--range", "9-3"]), ("past the end", ["--range", f"{n}-"]),
+                       ("the last none", ["--range=-0"]), ("no such file", None), ("no such model", None)):
+        where = ("t/tune2", "nope.bin") if what == "no such file" else ("t/none", "model.safetensors") if what == "no such model" else ("t/tune2", "model.safetensors")
+        code, out, err = cat(archive, *where, *(argv or []))
+        if code == 0 or out or not clean(err) or not err.strip():
+            bad.append(what)
+    expect("what names no byte, file or model is refused, with nothing on standard output", not bad, str(bad) if bad else "")
+    code, out, err = cat(archive, "t/tune2", "nope.bin", "--json")
+    expect("--json: the error event goes to standard error too", code != 0 and out == b"" and error_code(err) == "other", "" if error_code(err) == "other" else err[-300:])
+    code, out, err = cat(archive, "t/base", "notes.bin", "--no-lock")
+    expect("--no-lock: its note is not among the bytes", code == 0 and out == extra["notes.bin"] and "not locking" in err, "" if "not locking" in err else err[-300:])
+    run = subprocess.Popen([sys.executable, "-I", os.path.join(TOOL_DIR, "llm_archive.py"), "cat", archive, "t/base", "model.safetensors"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    head = run.stdout.read(100)
+    run.stdout.close()
+    err = run.stderr.read().decode("utf-8", "replace")
+    run.stderr.close()
+    expect("a reader of the output that goes away stops it, plainly", run.wait(60) != 0 and head == plain[:100] and clean(err) and "went away" in err, "" if "went away" in err else err[-300:])
+
+    zipped = os.path.join(root, "all.oczip")
+    code, out = tool("export", archive, zipped)
+    with la.open_model(zipped, "t/tune2") as r:
+        got = [r.read("model.safetensors", s, 5000) == delta[s:s + 5000] for s in (0, edge - 2500, n - 5000)]
+    code2, out2, err2 = cat(zipped, "q/Q8_0", "m.q8.gguf", "--range", "1000-1999")
+    try:
+        os.remove(zipped)
+        freed = True
+    except OSError:
+        freed = False
+    expect("a pack file is read the same way, and let go when the reader is closed", code == 0 and all(got) and code2 == 0
+           and out2 == original["q/Q8_0", "m.q8.gguf"][1000:2000] and freed, "" if code == 0 == code2 and freed else out[-300:] + err2[-300:])
+
+    print("  what a pack at fault answers")
+    quant_at = next(x["offset"] for x in regions_of("q/Q4_K", "m.q4.gguf") if x["kind"] == "quant")
+    fast, exact, problem = la.quant_predict, la.quant_predict_exact, la.ieee_problem
+    off = lambda predict: lambda *args: (lambda q, guess: (q ^ 1, guess))(*predict(*args))  # noqa: E731
+    printed = io.StringIO()
+    try:
+        la.ieee_problem = lambda: True
+        la.forget_cached_reads()
+        with la.open_model(archive, "q/Q4_K") as r, contextlib.redirect_stdout(printed):
+            got = r.read("m.q4.gguf", quant_at, 500)
+        expect("arithmetic not as it should be: read the exact way, and nothing printed", got == original["q/Q4_K", "m.q4.gguf"][quant_at:quant_at + 500] and not printed.getvalue(), printed.getvalue()[-200:])
+        la.ieee_problem = problem
+        la.quant_predict, la.quant_predict_exact = off(fast), off(exact)
+        la.forget_cached_reads()
+        with la.open_model(archive, "q/Q4_K") as r:
+            try:
+                r.read("m.q4.gguf", quant_at, 500)
+                answer = "read"
+            except la.ReadError as e:
+                answer = e.code
+            expect("a quantized tensor that does not rebuild here: inexact, not damaged; the rest of the file reads", answer == "inexact"
+                   and r.read("m.q4.gguf", 0, 16) == original["q/Q4_K", "m.q4.gguf"][:16], "" if answer == "inexact" else answer)
+    finally:
+        la.quant_predict, la.quant_predict_exact, la.ieee_problem = fast, exact, problem
+        la.forget_cached_reads()
+    wrong = "\n".join(f"_{name} = la.{name}\nla.{name} = lambda *args: (lambda q, guess: (q ^ 1, guess))(*_{name}(*args))" for name in ("quant_predict", "quant_predict_exact"))
+    code, out, err = cat(archive, "q/Q4_K", "m.q4.gguf", "--json", patch=wrong)
+    code2, out2, err2 = cat(archive, "q/Q4_K", "m.q4.gguf", "--range", f"{quant_at}-{quant_at + 99}", "--json", patch=wrong)
+    said = error_code(err) == "inexact" == error_code(err2)
+    expect("cat says the same, whole or a range", code != 0 and code2 != 0 and said and out2 == b"", "" if said else (err + err2)[-300:])
+
+    broken = os.path.join(root, "broken")
+    shutil.copytree(archive, broken)
+    p = la.open_pack(broken)
+    span = p.blob_span(entry(broken, "t/base", "model.safetensors")["sha256"])
+    header, frames, offsets = la.container_index(span)
+    hit = next(i for i, x in enumerate(header["regions"]) if x.get("dtype") == "BF16" and i > 1)
+    la.forget_cached_reads()
+    with open(span[0], "r+b") as f:
+        f.seek(span[1] + frames[hit][2] + frames[hit][3] // 2)
+        byte = f.read(1)
+        f.seek(-1, 1)
+        f.write(bytes([byte[0] ^ 0x55]))
+    at, sound = offsets[hit], offsets[hit] - 1000
+    coded = [x["offset"] for x in la.container_index(p.blob_span(entry(broken, "t/tune", "model.safetensors")["sha256"]))[0]["regions"] if "base" in x]
+    theirs, beside = coded[0], coded[1]  # the same tensor, coded whole against it; the next tensor
+    with la.open_model(broken, "t/base") as r, la.open_model(broken, "t/tune") as tune:
+        answers = []
+        for reader, where in ((r, at), (tune, theirs)):
+            try:
+                reader.read("model.safetensors", where + 10, 100)
+                answers.append("read")
+            except la.ReadError as e:
+                answers.append(e.code)
+        expect("a region whose stored bytes are damaged is not read, nor what is coded against it; the regions beside it are",
+               answers == ["damaged", "damaged"] and r.read("model.safetensors", sound, 900) == plain[sound:sound + 900]
+               and tune.read("model.safetensors", beside + 10, 900) == original["t/tune", "model.safetensors"][beside + 10:beside + 910], "" if answers == ["damaged", "damaged"] else str(answers))
+    code, out, err = cat(broken, "t/base", "model.safetensors", "--json")
+    code2, out2, err2 = cat(broken, "t/base", "model.safetensors", "--range", f"{at}-{at + 99}", "--json")
+    code3, out3, err3 = cat(broken, "t/base", "model.safetensors", "--range", f"{sound}-{sound + 899}")
+    expect("cat: damaged for the whole file and for that range, the bytes of a range beside it", code != 0 and error_code(err) == "damaged" and code2 != 0
+           and error_code(err2) == "damaged" and out2 == b"" and code3 == 0 and out3 == plain[sound:sound + 900] and clean(err + err2), "" if code3 == 0 and code and code2 else (err + err2 + err3)[-300:])
+    os.remove(blob_path(broken, entry(broken, "t/tune", "model.safetensors")["sha256"]))
+    la.forget_cached_reads()
+    with la.open_model(broken, "t/tune2") as r:
+        try:
+            r.read("model.safetensors", 0, 10)
+            answer = "read"
+        except la.ReadError as e:
+            answer = f"{e.code}: {e}"
+    code, out, err = cat(broken, "t/tune2", "model.safetensors", "--range", "0-9", "--json")
+    expect("a file whose base is gone from the pack: damaged, before anything is decoded", answer.startswith("damaged") and "missing" in answer
+           and code != 0 and out == b"" and error_code(err) == "damaged", "" if "missing" in answer and error_code(err) == "damaged" else answer + err[-200:])
+    la.forget_cached_reads()
+    la.close_pack_files()
+    shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     global failures
     os.makedirs(scratch, exist_ok=True)
@@ -3030,6 +3382,7 @@ def main():
     check_hardening()
     check_selected_files()
     check_pack_files()
+    check_reading()
 
     print("ALL PASSED" if not failures else f"{failures} FAILURE(S)")
     sys.exit(1 if failures else 0)

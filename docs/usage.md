@@ -2,8 +2,8 @@
 
 **English** · [中文](#使用方式)
 
-Everything goes through one script, `tools/llm_archive.py`, with eight commands: `pack`, `list`, `verify`,
-`restore`, `remove`, `rename`, `rebase` and `export` (or a small window for most of them: see below). It never
+Everything goes through one script, `tools/llm_archive.py`, with nine commands: `pack`, `list`, `verify`,
+`restore`, `cat`, `remove`, `rename`, `rebase` and `export` (or a small window for most of them: see below). It never
 downloads anything: get the model files however you like (Hugging Face, ModelScope, git, a mirror, a USB drive), then
 pack the folder. Run it with the Python of a portable copy ([Windows](build-windows.md) / [Linux](build-linux.md)),
 or any Python 3.13 with numpy and zstandard. Below, `python` means that interpreter; `-I`
@@ -21,7 +21,7 @@ model needs. A pack takes one of two forms, with the same tree inside:
   models there, one change at a time. Leave its insides to the tool: copy or move the whole folder, never parts of it.
 - **Pack file (`.oczip`): for cold storage.** The same tree in one ZIP file, made by `pack` (straight from model
   folders) or by `export` (from a pack folder). One file to copy, checksum and shelve on optical media, tape or an
-  offline drive. `list`, `verify` and `restore` read it as it is, without extracting anything. It is read-only: to
+  offline drive. `list`, `verify`, `restore` and `cat` read it as it is, without extracting anything. It is read-only: to
   change it, extract it into a pack folder (any ZIP tool), change that, and export again.
 
 Commands name a pack by its path (the folder, or the `.oczip`) and a model by its name in the pack
@@ -85,11 +85,11 @@ The `code` of an error tells programs what failed; the text is for people and ma
 |---|---|---|
 | `exists` | the destination holds something already: files with other contents (restore), the pack file (export, pack) | restore, export: run again with `--overwrite`; pack never writes over a pack file |
 | `name_taken` | the pack holds a model of that name (or of the same manifest file, case ignored); rename: the new name or path is taken | pack: `--replace` or `--add`; else another name |
-| `busy` | the pack folder is in use by another command | run again when it has finished |
+| `busy` | the pack folder is in use by another command, or by a program reading it (`open_model`) | run again when it has finished |
 | `no_room` | not enough free space, found before writing or while writing | free space, or point `OC_TMP` elsewhere |
 | `damaged` | a blob is damaged or missing: verify found it, or another command met it (restore, export, rebase, remove) | run `verify` for the full report; verify itself gives it first, as a `damage` event (the others do not) |
-| `inexact` | a tensor's stored bytes are intact but do not rebuild against its base on this machine (restore, verify), or `--accept-inexact` wrote a file that is not the original | try another machine; restore: `--accept-inexact` writes it all the same |
-| `cancelled` | stopped by Ctrl+C, or by the window's Cancel | — |
+| `inexact` | a tensor's stored bytes are intact but do not rebuild against its base on this machine (restore, cat, verify), or `--accept-inexact` wrote a file that is not the original | try another machine; restore: `--accept-inexact` writes it all the same |
+| `cancelled` | stopped by Ctrl+C, or by the window's Cancel; cat: what was reading its output went away | — |
 | `other` | anything else | read the text |
 
 `--progress` reports on stderr, about once a second, how far the current step is: the step (`hashing <model>`,
@@ -97,7 +97,8 @@ The `code` of an error tells programs what failed; the text is for people and ma
 the time so far; with `--json` each report is `{"event": "progress", "step", "item", "done", "total", "seconds"}`.
 Where nothing can be counted (choosing a base, restoring one), the report still comes and says what it is doing. It is
 on by default when stderr is a terminal (one line, rewritten in place). Results never go to stderr, so a program
-reading stdout never has to tell the two apart.
+reading stdout never has to tell the two apart. `cat` is the one command whose stdout is not lines: it carries a
+file's bytes, and everything else, the error event included, goes to stderr.
 
 To tell whether a pack folder has changed (another program, another agent), look at `ocpack.json`: every command that
 changes the pack rewrites it last, with the time in `changed`, so its time stamp moves once per change, when the change
@@ -438,6 +439,84 @@ and says so; restore into an empty folder with `--overwrite` there. Restore refu
 destination that is a pack folder or inside one (`_kit` included), where restored files would lie among the pack's
 own: restore beside it.
 
+## Reading without restoring: `cat` and `open_model`
+
+```bash
+python -I tools/llm_archive.py cat <pack> MODEL PATH [--range START-END] [--no-lock]
+```
+
+Writes one file of a model to standard output, to be piped or served without restoring it anywhere first. Standard
+output then holds the file's bytes and nothing else: what the command has to say (notes, progress, with `--json` the
+error event) goes to stderr. `--range` takes the bytes an HTTP Range names, counted from 0 with both ends included:
+`START-END`, `START-` (to the end) or `--range=-N` (the last N). An end past the file's is the file's; a range that
+names no byte of the file is refused.
+
+A file is stored as regions (a tensor, or up to 64 MiB of one as packed by default; 16 MiB where it is coded with
+`ans16`), each decoded on its own. So a
+range costs the regions it lies in and no more, whatever the file's size. A region coded against another file reads
+of that file only the bytes it needs, the same way, down the chain: nothing is written anywhere, and `OC_TMP` is not
+used. Without `--range` the file is decoded as `restore` decodes it, several regions at once, which is the faster way
+through a whole file; a delta then restores the base files it reads into `OC_TMP` first, as restore does.
+
+No blob is hashed beforehand, as `restore` does: that reads a whole blob, to give a few bytes of it. The blobs'
+structure is checked from their headers, and every region decoded against its CRC, so the bytes written are right or
+the command fails (`damaged`; `inexact` as for restore, with nothing to accept). Without `--range` the whole file's
+SHA-256 is compared too, at the end, when its bytes are out already: mind the exit code. That a pack is sound is for
+`verify` to say. If what reads the output goes away, the command stops with `cancelled`.
+
+What a range costs depends on how its regions are stored ([measured](benchmarks.md#reading-by-ranges-cli-08-qwen25-05b-family)
+on a 0.5B family). Byte planes and zstd decode at hundreds of MiB/s: 32 MiB read cold took 0.14 s. A fine-tune stored
+as an `ans16` delta decodes on one core and needs its base's bytes first: 32 MiB took about 2 s, a whole file came
+at 19 MiB/s, and at 10 MiB/s where its base is itself a delta; a quantized tensor rebuilt from its parent likewise
+(8 to 14 MiB/s). A region read again within the cache takes milliseconds. For a whole file, `cat` without `--range`
+is several times faster on deltas (66 MiB/s for that fine-tune), since it decodes in one process per CPU. All of
+this is with NumPy alone; the [optional C decoder](#optional-a-faster-ans16-decoder-in-c) makes deltas about four
+times faster to read by ranges.
+
+A Python program can read the same way in its own process, without starting a command for every read: a server
+answering Range requests, say.
+
+```python
+import sys
+sys.path.insert(0, "tools")              # the folder llm_archive.py is in
+import llm_archive
+
+with llm_archive.open_model("packs", "Qwen/Qwen2.5-7B") as reader:
+    for f in reader.files():             # [{"path", "size", "sha256"}, ...]
+        head = reader.read(f["path"], 0, 1 << 20)
+```
+
+- `open_model(pack, model, lock=True, threads=None)` gives a reader of one model of a pack folder or pack file;
+  `reader.name` is the model's name as the pack has it. Close it with `reader.close()`, or use it in a `with` statement.
+- `reader.files()` lists the model's files in the manifest's order; `sha256` is the original file's.
+- `reader.read(path, start=0, length=None)` returns the bytes from `start`, `length` of them or to the end, cut at
+  the file's end as a file's `read` is. Whole regions are decoded, checked by their CRC, and the last ones kept in
+  memory (`llm_archive.FRAME_CACHE_BYTES`, 384 MiB, for all readers together), so reads that follow one another
+  decode each region once.
+- A reader starts no threads of its own: it works in the threads that call `read`, as many as there are. `threads`
+  limits how many of them decode a region at the same time, so about how many CPUs the reader takes: the others wait
+  their turn (a read of what is kept already never waits). The default is 4, or fewer where there are fewer CPUs or
+  `OC_WORKERS` is lower; give `threads=2` to leave a small machine more room, or more than 4 on a large one. On deltas
+  with the C decoder, eight callers got 62, 100, 137 and 152 MiB/s with `threads` 1, 2, 4 and 8.
+- Any number of threads may call `read` at once; a region two of them want is decoded once. Threads speed up files
+  stored as byte planes or zstd (440 MiB/s with eight, 232 with one), not deltas and rebuilt quantized tensors:
+  those are decoded one region at a time, so all the readers of a process together get what one gets (with the
+  optional C decoder, deltas gain from threads too: 140 MiB/s with eight). Each read in
+  progress holds the regions it is decoding and what they are coded against: tens to a few hundred MiB.
+- While a reader is open it holds the pack folder's shared lock, as a running `restore` does: `pack`, `remove`,
+  `rename` and `rebase` there are refused (`busy`) until it is closed; other readers are not. Close the readers to
+  change the pack. `lock=False` is `--no-lock`. A pack file is not locked.
+- Errors: `llm_archive.ReadError` when the pack does not give the bytes, with `.code` one of the codes above:
+  `busy` (opening a pack folder that is being changed), `damaged`, `inexact` (a server might then send its client
+  elsewhere for that file) or `other`; `LookupError` for a model or file the pack has not; `ValueError` for a
+  negative start or length, or a closed reader; `OSError` as the system raises it.
+- It prints nothing and starts no worker processes, so the calling script needs no `if __name__ == "__main__"`
+  for it.
+
+`cat`, `open_model`, the reader's `files`, `read`, `close`, `name` and `threads`, and `ReadError` with its codes are the
+interface for programs, there from CLI 0.8 on: a change to any of them will be named in the notes of the release that
+makes it. Every other name in `llm_archive.py` is the tool's own and may change with any version.
+
 ## 6. `remove` and `rename`
 
 ```bash
@@ -564,11 +643,52 @@ OverCompressing detects damage (every blob's own SHA-256, a CRC per region, ever
 it. Bit-level damage is the job of the hardware and the file system (RAID, ECC, ZFS/Btrfs/ReFS); keep copies on more
 than one medium: see [protection.md](protection.md).
 
+## Optional: a faster ans16 decoder, in C
+
+Everything works with Python, numpy and zstandard alone. One part is slow that way: `ans16`, the coder of deltas, is
+decoded by NumPy in small steps, about 20 MiB/s on one core, and threads do not help it. `tools/ans16_native.c` is
+that decoder's inner loop in C: one file of C99 with no dependencies, given as source only. Build it yourself if you
+want the speed; if you do not, nothing changes.
+
+```bash
+cd tools
+cc -O2 -shared -fPIC -o ans16_native.so ans16_native.c       # Linux
+cc -O2 -shared -o ans16_native.dylib ans16_native.c          # macOS
+cl /O2 /LD ans16_native.c /Fe:ans16_native.dll               # Windows: an "x64 Native Tools" prompt of Visual Studio
+gcc -O2 -shared -o ans16_native.dll ans16_native.c           # Windows: MinGW-w64 (clang works like gcc)
+```
+
+Build it for the architecture of the Python that runs the tool, and leave the library beside `llm_archive.py` (in a
+portable copy: its `tools` folder). The tool looks for it there and nowhere else, and `--version` says what decodes:
+
+```
+OverCompressing CLI 0.8 (...), format 5
+ans16 decoder: C (ans16_native.so)
+```
+
+- It changes how fast files come back, never what comes back: packs are the same, with it or without, and a pack
+  made with it restores without it. Only decoding uses it (restore, verify, cat, `open_model`, and the check `pack`
+  and `rebase` make of what they wrote); coding a delta is NumPy as before.
+- The tool trusts it no further than it can check. When it loads, it must decode a sample exactly as NumPy does, or it
+  is not used. Every region it decodes is still checked against its CRC; if a region comes out wrong, NumPy decodes
+  it again, and if NumPy then gets it right, the library is not used again in that run. So a library that is wrong
+  (built from another version, or for another machine) costs time, not files.
+- `OC_NATIVE=0` turns it off. A library of another version of the tool is not used; `--version` says to build it again.
+- It is given only what `llm_archive.py` has already checked (every header, every table), allocates nothing and is
+  about a hundred lines; read it before you build it, as you would any code that is to read packs from others.
+
+What it gains, [measured](benchmarks.md#reading-by-ranges-cli-08-qwen25-05b-family) on a 0.5B family (Windows, MSVC):
+one 16 MiB ans16 region in 0.08 s instead of 0.58 s. Reading a fine-tune by ranges: 77 MiB/s with one thread instead
+of 19, and 140 MiB/s with eight, since the C loop does not hold the interpreter. A whole fine-tune through `cat` or
+`restore`: 6.7 s instead of 14.3 s. Quantized tensors rebuilt from their parent gain what their parent's decoding
+gains (two to three times): rebuilding them is still NumPy.
+
 ## Environment variables
 
 | variable | effect |
 |---|---|
 | `OC_TMP` | folder for restored base files (needs room for the base files a delta reads) and for the file `rebase` re-packs |
+| `OC_NATIVE` | `0`: decode ans16 by NumPy even where the C library is built (see above) |
 | `OC_WORKERS` | cap on ans16 worker processes, a whole number of at least 1 (lower it on small-RAM machines); it also caps the threads that code byte planes and zstd (at most 8) and that hash files (at most 4); at most 61 processes on Windows; any other value (only the digits 0–9 count) stops every command with an error |
 
 ## Rules for a healthy pack
@@ -640,7 +760,7 @@ from the repository. A `_kit/` of that kind in an older pack still works as its 
 
 [English](#usage) · **中文**
 
-所有功能都在 `tools/llm_archive.py` 這支程式裡，共八個指令：`pack`、`list`、`verify`、`restore`、`remove`、`rename`、
+所有功能都在 `tools/llm_archive.py` 這支程式裡，共九個指令：`pack`、`list`、`verify`、`restore`、`cat`、`remove`、`rename`、
 `rebase`、`export`（大部分也可以用圖形介面，見下文）。本工具不會下載任何東西：請用你習慣的方式取得模型檔（Hugging Face、
 ModelScope、git、鏡像站、隨身碟皆可），再打包整個資料夾。請用可攜版的 Python（依建置頁面
 [Windows](build-windows.md) / [Linux](build-linux.md) 做出），或任何裝有 numpy 與 zstandard 的 Python 3.13 來執行。以下的
@@ -657,7 +777,7 @@ pack 用來存放模型。每個檔案只存一份，稱為 *blob*，以原始�
   模型一份 manifest，例如 `models/Qwen__Qwen2.5-7B.json`）與 `blobs/`。模型的新增、重新打包、移除、改名與 rebase 都在這裡
   進行，一次一項。內部請交給工具管理：要複製或搬移就整個資料夾一起，不要只動其中一部分。
 - **pack 檔（`.oczip`）：便於冷儲存管理。** 同樣的結構裝進一個 ZIP 檔，可以用 `pack` 直接從模型資料夾產生，或用 `export`
-  從 pack 資料夾匯出。只有一個檔案，方便複製、計算校驗、放到光碟、磁帶或離線硬碟保存。`list`、`verify` 與 `restore` 可以
+  從 pack 資料夾匯出。只有一個檔案，方便複製、計算校驗、放到光碟、磁帶或離線硬碟保存。`list`、`verify`、`restore` 與 `cat` 可以
   直接讀取，不必解開。它是唯讀的：要修改時，用任何 ZIP 工具解開成 pack 資料夾，在其中修改後再 export。
 
 指令以路徑指定 pack（資料夾或 `.oczip`），以 pack 中的名稱指定模型（`Qwen/Qwen2.5-7B`；用它 manifest 的檔名
@@ -714,17 +834,18 @@ python -I tools/llm_archive.py pack models/Qwen2.5-7B Qwen2.5-7B.oczip
 |---|---|---|
 | `exists` | 目的地已有東西：內容不同的檔案（restore）、該 pack 檔（export、pack） | restore、export：加 `--overwrite` 重跑；pack 絕不覆寫 pack 檔 |
 | `name_taken` | pack 裡已有同名模型（或大小寫不計時同一個 manifest 檔名）；rename：新名稱或新路徑已被使用 | pack：改用 `--replace` 或 `--add`；其他：換個名稱 |
-| `busy` | pack 資料夾正被另一個指令使用 | 等它結束再跑 |
+| `busy` | pack 資料夾正被另一個指令使用，或正被程式讀取（`open_model`） | 等它結束再跑 |
 | `no_room` | 空間不足，寫入前或寫入途中發現 | 清出空間，或把 `OC_TMP` 指到別處 |
 | `damaged` | 有 blob 損毀或遺失：verify 發現，或其他指令（restore、export、rebase、remove）途中遇到 | 執行 `verify` 取得完整報告；只有 verify 自己會先輸出它（`damage` 事件），其他指令不會 |
-| `inexact` | tensor 儲存的資料完好，但在這台機器上無法依基底重建（restore、verify），或 `--accept-inexact` 寫出了不是原檔的檔案 | 換一台機器試；restore：`--accept-inexact` 仍會寫出 |
-| `cancelled` | 被 Ctrl+C 或視窗的 Cancel 中止 | — |
+| `inexact` | tensor 儲存的資料完好，但在這台機器上無法依基底重建（restore、cat、verify），或 `--accept-inexact` 寫出了不是原檔的檔案 | 換一台機器試；restore：`--accept-inexact` 仍會寫出 |
+| `cancelled` | 被 Ctrl+C 或視窗的 Cancel 中止；cat：讀取輸出的一方離開了 | — |
 | `other` | 其他所有情況 | 看文字 |
 
 `--progress` 會在 stderr 上大約每秒報告一次目前步驟的進度：步驟名稱（`hashing <模型>`、`packing <模型>`、`verifying`、
 `restoring <模型>`、`exporting` 等）、已完成與總量的位元組、正在處理的檔案、已經過的時間；搭配 `--json` 時，每次報告是
 `{"event": "progress", "step", "item", "done", "total", "seconds"}`。無法計量的步驟（挑選 base、還原 base）也照樣定時報告，
 說明正在做什麼。stderr 是終端機時預設開啟（同一行原地更新）。結果一律不會寫到 stderr，讀 stdout 的程式不必分辨兩者。
+只有 `cat` 的 stdout 不是一行一行的結果：它是檔案的位元組，其餘的一切（包括錯誤事件）都寫到 stderr。
 
 要判斷 pack 資料夾有沒有被改動（其他程式、其他 AI 代理），看 `ocpack.json` 即可：每個會改動 pack 的指令都會在最後一步重寫它，
 `changed` 欄位記錄時間，所以每次改動完成時，它的時間戳會變一次。
@@ -996,6 +1117,69 @@ python -I tools/llm_archive.py restore <pack> 模型 <目的資料夾> [--overwr
 遇到這些情況會改用下一個名稱（`<檔名>.not-exact (1).txt`），實際名稱會顯示在輸出中（`inexact` 事件的 `note`）。說明檔寫不出來時，檔案也不會寫出。
 之後若還原成功，舊的說明檔會留在原處，請自行刪除。
 
+## 不還原直接讀取：`cat` 與 `open_model`
+
+```bash
+python -I tools/llm_archive.py cat <pack> 模型 路徑 [--range START-END] [--no-lock]
+```
+
+把模型的一個檔案寫到標準輸出，可以接管線或直接提供給別人，不必先還原到任何地方。標準輸出只有檔案的內容：指令要說的其他
+東西（提示、進度、搭配 `--json` 時的錯誤事件）都寫到 stderr。`--range` 指定的位元組與 HTTP Range 相同，從 0 起算、頭尾都包含：
+`START-END`、`START-`（到結尾）或 `--range=-N`（最後 N 個）。結尾超過檔案大小時以檔案結尾為準；範圍裡沒有任何位元組時會拒絕。
+
+檔案是分區段存放的（一個 tensor，或它的一部分，預設打包時最多 64 MiB；以 `ans16` 存放時最多 16 MiB），每個區段可以獨立解碼。所以讀取一個範圍，只需要解碼
+它所在的那幾個區段，與檔案大小無關。以另一個檔案為基底的區段，也只用同樣的方式讀取基底中用到的位元組，一路往下：不寫任何
+暫存檔，也不使用 `OC_TMP`。不加 `--range` 時，檔案會像 `restore` 那樣解碼，同時處理多個區段，讀整個檔案時比較快；此時差異檔
+會像 restore 一樣，先把用到的 base 檔還原到 `OC_TMP`。
+
+不會像 `restore` 那樣事先計算 blob 的雜湊：那要讀完整個 blob，卻只為了取出其中幾個位元組。blob 的結構會依標頭檢查，每個解碼的
+區段都核對 CRC，所以寫出的位元組一定正確，否則指令失敗（`damaged`；`inexact` 與 restore 相同，但沒有接受的選項）。不加
+`--range` 時，最後還會比對整個檔案的 SHA-256，這時位元組已經寫出去了：請留意結束碼。pack 是否健全，要用 `verify` 檢查。
+讀取輸出的一方中途離開時，指令以 `cancelled` 結束。
+
+讀取一個範圍的成本取決於區段的儲存方式（[實測](benchmarks.md#reading-by-ranges-cli-08-qwen25-05b-family)，0.5B 家族）。
+byte plane 與 zstd 每秒可解數百 MiB：冷讀 32 MiB 花 0.14 秒。以 `ans16` 差異存放的微調模型只能用單核心解碼，而且要先取得
+基底的位元組：32 MiB 約 2 秒，整個檔案約 19 MiB/s，基底本身也是差異檔時約 10 MiB/s；由母 tensor 重建的量化 tensor 也類似
+（8 到 14 MiB/s）。快取內再讀一次同一個區段只要幾毫秒。要讀整個檔案時，不加 `--range` 的 `cat` 在差異檔上快好幾倍
+（同一個微調模型 66 MiB/s），因為它每個 CPU 用一個行程解碼。以上都是只用 NumPy 的數字；
+[選用的 C 解碼器](#選用以-c-加速-ans16-解碼)能讓差異檔的範圍讀取快約四倍。
+
+Python 程式可以在自己的行程裡用同樣的方式讀取，不必每次讀取都啟動一個指令，例如回應 Range 請求的伺服器：
+
+```python
+import sys
+sys.path.insert(0, "tools")              # llm_archive.py 所在的資料夾
+import llm_archive
+
+with llm_archive.open_model("packs", "Qwen/Qwen2.5-7B") as reader:
+    for f in reader.files():             # [{"path", "size", "sha256"}, ...]
+        head = reader.read(f["path"], 0, 1 << 20)
+```
+
+- `open_model(pack, model, lock=True, threads=None)` 開啟 pack 資料夾或 pack 檔中的一個模型；`reader.name` 是 pack 中的
+  模型名稱。用完以 `reader.close()` 關閉，或放在 `with` 裡使用。
+- `reader.files()` 依 manifest 的順序列出模型的檔案；`sha256` 是原始檔的。
+- `reader.read(path, start=0, length=None)` 傳回從 `start` 開始的 `length` 個位元組（省略則到結尾），超過檔案結尾的部分
+  截掉，和檔案的 `read` 一樣。區段整段解碼、核對 CRC，最近用過的留在記憶體裡（`llm_archive.FRAME_CACHE_BYTES`，384 MiB，
+  所有 reader 共用），所以連續的讀取中每個區段只解碼一次。
+- reader 自己不開任何執行緒：它在呼叫 `read` 的執行緒裡工作，呼叫端有幾個就是幾個。`threads` 限制其中同時解碼區段的
+  數量，也就是 reader 大約最多佔用幾個 CPU；其餘的排隊等候（讀取已在快取裡的區段不必等）。預設是 4，CPU 較少或
+  `OC_WORKERS` 較低時取較小的值；小機器想多留一點餘裕可以給 `threads=2`，大機器可以給超過 4。差異檔搭配 C 解碼器時，
+  8 個呼叫端在 `threads` 為 1、2、4、8 時分別得到 62、100、137、152 MiB/s。
+- 多個執行緒可以同時呼叫 `read`；兩個執行緒要同一個區段時只解碼一次。以 byte plane 或 zstd 存放的檔案，多執行緒會更快
+  （8 個執行緒 440 MiB/s，1 個 232）；差異檔與重建的量化 tensor 不會：這類區段一次只解碼一個，所以同一個行程裡所有讀取
+  合計的速度和單一讀取相同（編譯了選用的 C 解碼器之後，差異檔也能靠多執行緒加速：8 個執行緒 140 MiB/s）。每個進行中的讀取會佔用它正在解碼的區段和這些區段的基底：約數十到數百 MiB。
+- reader 開啟期間持有 pack 資料夾的共用鎖，和執行中的 `restore` 一樣：這段期間對它執行 `pack`、`remove`、`rename`、
+  `rebase` 會被拒絕（`busy`），其他讀取不受影響。要修改 pack 時請先關閉 reader。`lock=False` 等同 `--no-lock`。pack 檔不上鎖。
+- 錯誤：pack 無法提供位元組時是 `llm_archive.ReadError`，其 `.code` 是上面的錯誤碼之一：`busy`（開啟正在被修改的 pack
+  資料夾）、`damaged`、`inexact`（伺服器這時可以請對方改向別處取得該檔案）或 `other`；pack 裡沒有該模型或檔案是
+  `LookupError`；`start` 或 `length` 為負、或 reader 已關閉是 `ValueError`；系統錯誤照原樣是 `OSError`。
+- 它不印任何東西，也不啟動 worker 行程，所以呼叫它的腳本不需要為它加 `if __name__ == "__main__"`。
+
+`cat`、`open_model`、reader 的 `files`、`read`、`close`、`name`、`threads`，以及 `ReadError` 與它的錯誤碼，是給程式使用的介面，從
+CLI 0.8 起提供：其中任何一項有變動時，會寫在該版本的發行說明裡。`llm_archive.py` 裡其他的名稱都是工具自己用的，任何版本都
+可能更改。
+
 ## 6. `remove` 與 `rename`
 
 ```bash
@@ -1103,11 +1287,48 @@ pack 檔必須放在 pack 資料夾之外（也不能在其他 pack 資料夾裡
 本工具負責偵測損毀（每個 blob 自己的 SHA-256、每個區塊的 CRC、每個檔案的 SHA-256），不負責修復。位元層級的損毀交給硬體與
 檔案系統（RAID、ECC、ZFS/Btrfs/ReFS）；並在不只一種媒體上保留副本：詳見 [protection.md](protection.md)。
 
+## 選用：以 C 加速 ans16 解碼
+
+只靠 Python、numpy 與 zstandard，所有功能都能用。只有一個地方慢：差異檔的編碼 `ans16` 是用 NumPy 一小步一小步解碼的，
+單核心約 20 MiB/s，多執行緒也幫不上忙。`tools/ans16_native.c` 是這個解碼器最內層的迴圈，用 C 寫成：一個 C99 檔案，
+沒有任何相依套件，只提供原始碼。想要速度就自己編譯；不編譯的話，一切照舊。
+
+```bash
+cd tools
+cc -O2 -shared -fPIC -o ans16_native.so ans16_native.c       # Linux
+cc -O2 -shared -o ans16_native.dylib ans16_native.c          # macOS
+cl /O2 /LD ans16_native.c /Fe:ans16_native.dll               # Windows：Visual Studio 的「x64 Native Tools」命令提示字元
+gcc -O2 -shared -o ans16_native.dll ans16_native.c           # Windows：MinGW-w64（clang 用法同 gcc）
+```
+
+編譯的目標架構要和執行工具的 Python 相同，編好的函式庫放在 `llm_archive.py` 旁邊（可攜版：它的 `tools` 資料夾）。
+工具只會在那裡找，不會去別處找；`--version` 會顯示目前由誰解碼：
+
+```
+OverCompressing CLI 0.8 (...), format 5
+ans16 decoder: C (ans16_native.so)
+```
+
+- 它只影響還原的速度，不影響還原的內容：有沒有它，pack 都一樣，用它打包的 pack 沒有它也能還原。只有解碼會用到它
+  （restore、verify、cat、`open_model`，以及 `pack` 與 `rebase` 對剛寫出的資料所做的檢查）；差異檔的編碼仍然是 NumPy。
+- 工具只在能驗證的範圍內信任它。載入時它必須把一份樣本解得和 NumPy 完全相同，否則不使用。它解出的每個區段仍然核對
+  CRC；若某個區段解錯，改由 NumPy 重解一次，而 NumPy 若解對了，這次執行就不再使用這個函式庫。所以函式庫有問題時
+  （用別的版本編的、或編給別種機器的），損失的是時間，不是檔案。
+- `OC_NATIVE=0` 可以關掉它。版本和工具不合的函式庫不會被使用，`--version` 會提示重新編譯。
+- 交給它的資料都是 `llm_archive.py` 已經檢查過的（所有標頭與表格），它不配置記憶體，全部大約一百行；它將來要讀別人給的
+  pack，編譯之前請先讀過一遍，就像對待任何這類程式碼一樣。
+
+效益（[實測](benchmarks.md#reading-by-ranges-cli-08-qwen25-05b-family)，0.5B 家族，Windows、MSVC）：一個 16 MiB 的 ans16
+區段從 0.58 秒變成 0.08 秒。以範圍讀取微調模型：單執行緒 77 MiB/s（原本 19），8 個執行緒 140 MiB/s，因為 C 迴圈不會佔住
+直譯器。用 `cat` 或 `restore` 取出整個微調模型：6.7 秒（原本 14.3 秒）。由母 tensor 重建的量化 tensor，加速幅度就是母 tensor
+解碼的加速幅度（兩到三倍）：重建本身仍然是 NumPy。
+
 ## 環境變數
 
 | 變數 | 作用 |
 |---|---|
 | `OC_TMP` | 暫存還原 base 檔的資料夾，需容納差異檔用到的 base 檔；`rebase` 重新打包的檔案也放在這裡 |
+| `OC_NATIVE` | `0`：即使編譯了 C 函式庫，也用 NumPy 解碼 ans16（見上文） |
 | `OC_WORKERS` | ans16 平行程序數上限，須為 1 以上的整數（記憶體小的機器請調低）；同時也是位元平面與 zstd 編碼執行緒（最多 8 個）和計算雜湊執行緒（最多 4 個）的上限；Windows 上程序最多 61 個；其他值（只認 0–9 的數字）會讓所有指令直接報錯 |
 
 ## pack 注意事項

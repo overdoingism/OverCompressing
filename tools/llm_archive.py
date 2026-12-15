@@ -10,6 +10,7 @@ ARCHIVE_FORMAT.md.
     python -I llm_archive.py list    <pack> [MODEL]
     python -I llm_archive.py verify  <pack> [MODEL ...]
     python -I llm_archive.py restore <pack> MODEL <dest_dir> [--overwrite] [--file PATH ...] [--flat]
+    python -I llm_archive.py cat     <pack> MODEL PATH [--range START-END]
     python -I llm_archive.py remove  <pack_folder> MODEL ... [--file PATH ...] [--dry-run]
     python -I llm_archive.py rename  <pack_folder> MODEL NEW_NAME | <pack_folder> MODEL --file PATH NEW_PATH
     python -I llm_archive.py init    <folder> [--name NAME]
@@ -68,7 +69,7 @@ from fractions import Fraction
 import numpy as np
 import zstandard
 
-VERSION = "0.7"  # of this command-line tool (the window has its own); raised by hand for changes people see
+VERSION = "0.8"  # of this command-line tool (the window has its own); raised by hand for changes people see
 FORMAT_VERSION = 5
 SKIP_DIRS = {".git", ".cache", "__MACOSX"}  # bookkeeping of git / download tools / macOS unzipping: not model files
 SKIP_FILES = {".hf_files.json", "thumbs.db", "desktop.ini", ".ds_store"}  # compared ignoring case: staging metadata of
@@ -89,14 +90,18 @@ FLOAT_DTYPES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E5M2": 1}  # fl
 # the line people would see. Progress goes to stderr, so a program reading the results never has to tell them apart.
 
 JSON_OUT = False
+DATA_OUT = False  # cat: stdout carries the file's bytes, so every line (the error event too) goes to stderr
+_QUIET = threading.local()  # .on: this thread reads for a program (ModelReader), which is told by exceptions alone
 
 
 def say(text, event="note", **fields):
     """One line of output: `text`, or with --json the object {"event": event, "text": text, **fields}."""
+    if getattr(_QUIET, "on", False):
+        return
     line = json.dumps({"event": event, "text": text, **fields}) if JSON_OUT else text
     with PROGRESS.lock:
         PROGRESS.clear()
-        print(line, flush=True)
+        print(line, file=sys.stderr if DATA_OUT else sys.stdout, flush=True)
 
 
 # What failed, for programs: the "code" of the error event that ends --json output. The text is for people and may
@@ -1073,13 +1078,19 @@ def ans16_contexts(base, dtype, min_context, count=None):
     """(context of each of the first `count` weights, or of all; sorted ids of the contexts the whole region uses)."""
     shift, mask = ANS16_EXPONENT[dtype]
     ctx = ((base >> shift) & mask).astype(np.int32)
-    counts = np.bincount(ctx, minlength=256)
+    rare, ids = context_ids(np.bincount(ctx, minlength=256), min_context)
+    ctx = ctx[:count]
+    return np.where(rare[ctx], np.int32(ANS16_RARE_CONTEXT), ctx), ids
+
+
+def context_ids(counts, min_context):
+    """(which of the 256 exponents are too rare in a region for a table of their own, sorted ids of the contexts the
+    region uses), from how many of its base weights have each exponent."""
     rare = (counts > 0) & (counts < min_context)
     ids = np.flatnonzero((counts > 0) & ~rare)
     if rare.any():
         ids = np.append(ids, ANS16_RARE_CONTEXT)
-    ctx = ctx[:count]
-    return np.where(rare[ctx], np.int32(ANS16_RARE_CONTEXT), ctx), ids
+    return rare, ids
 
 
 def group_starts(k):
@@ -1196,9 +1207,106 @@ def ans16_encode(base, target, dtype, prec=ANS16_PREC, min_context=ANS16_MIN_CON
     return head + tables_z + states.astype("<u8").tobytes() + counts_z + words.astype("<u4").tobytes()
 
 
-def ans16_decode(base, payload, dtype, stop=None, predicted=None):
+NATIVE_API = 1  # the oc_ans16_version() of the ans16_native.c this tool can use
+NATIVE_BITS = 12  # the C loop finds a slot's table entry among those of one of 2^12 buckets of its context
+NATIVE = {"tried": False, "decode": None, "state": "NumPy"}
+
+
+def native_ans16():
+    """The C loops of the ans16 decoder (the library itself), if the library built from ans16_native.c lies beside this
+    file, loads, is of the version this tool knows and decodes a sample as NumPy does; else None, and ans16 is
+    decoded by NumPy as ever. Looked for once per process, and only there (it is code, as this file is). OC_NATIVE=0
+    turns it off. NATIVE["state"] says which it is, for --version."""
+    if NATIVE["tried"]:
+        return NATIVE["decode"]
+    NATIVE["tried"] = True
+    name = "ans16_native" + {"win32": ".dll", "darwin": ".dylib"}.get(sys.platform, ".so")
+    where = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    if os.environ.get("OC_NATIVE", "").strip() == "0":
+        NATIVE["state"] = "NumPy (OC_NATIVE=0)"
+        return None
+    if not os.path.isfile(where):
+        return None
+    try:
+        import ctypes as c
+        lib = c.CDLL(where)
+        lib.oc_ans16_version.restype, lib.oc_ans16_version.argtypes = c.c_int, []
+        if lib.oc_ans16_version() != NATIVE_API:
+            NATIVE["state"] = f"NumPy ({name} is of another version: build it again from ans16_native.c)"
+            return None
+        lib.oc_ans16_exponents.restype = None
+        lib.oc_ans16_exponents.argtypes = [c.c_void_p, c.c_uint64, c.c_uint32, c.c_uint32, c.c_void_p]
+        lib.oc_ans16_decode.restype = c.c_int
+        lib.oc_ans16_decode.argtypes = [c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint64, c.c_void_p, c.c_uint32, c.c_uint32,
+                                        c.c_void_p, c.c_uint32, c.c_uint32, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p,
+                                        c.c_void_p, c.c_void_p, c.c_void_p, c.c_uint64, c.c_int]
+    except (OSError, AttributeError) as e:
+        NATIVE["state"] = f"NumPy ({name} does not load: {e})"
+        return None
+    decode = NATIVE["decode"] = lib  # for the sample only, until it has passed
+    try:
+        base = (np.arange(3000, dtype=np.uint32) * 40503 % 65536).astype(np.uint16)
+        target = (base + np.arange(3000, dtype=np.uint32) * 7919 % 37).astype(np.uint16)
+        sample = ans16_encode(base, target, "BF16")
+        same = all(np.array_equal(ans16_decode(base, sample, "BF16", stop), ans16_decode(base, sample, "BF16", stop, native=False))
+                   for stop in (None, 1234))
+    except Exception:
+        same = False
+    if not same:
+        NATIVE["decode"] = None
+        NATIVE["state"] = f"NumPy ({name} decodes a sample otherwise: not used)"
+        return None
+    NATIVE["state"] = f"C ({name})"
+    return decode
+
+
+def native_erred():
+    """The C loop gave other bytes than NumPy for a region: it is not used again in this process."""
+    NATIVE["decode"], NATIVE["state"] = None, "NumPy (the C decoder erred on a region: not used)"
+
+
+def native_decode(lib, states, lane_counts, words, n, stop, prec, table_keys, k, cum, freq, sym, base, dtype, min_context,
+                  ctx_ids, predicted):
+    """What ans16_contexts, rans_decode and the sum after them give, by the C loops: the first `stop` (or all n)
+    target weights."""
+    m = n if stop is None else min(stop, n)
+    if predicted.size < m:
+        raise ValueError("ans16 region size does not match its prediction")
+    plain = dict(requirements=("A", "C"))  # aligned and in one piece, copied only if not (a view into a payload may be neither)
+    base = np.require(base, np.uint16, **plain)
+    shift, mask = ANS16_EXPONENT[dtype]
+    counts = np.zeros(256, np.uint64)
+    lib.oc_ans16_exponents(base.ctypes.data, n, shift, mask, counts.ctypes.data)
+    rare, used = context_ids(counts.astype(np.int64), min_context)
+    if not np.array_equal(used, ctx_ids):
+        raise ValueError("ans16 contexts do not match the base (wrong base or corrupt payload)")
+    ctx_of = np.searchsorted(ctx_ids, np.where(rare, ANS16_RARE_CONTEXT, np.arange(256)))  # of each exponent the region has
+    ctx_of = np.where(counts > 0, ctx_of, 0).astype(np.uint16)
+    lanes, contexts, bits = states.size, k.size, min(NATIVE_BITS, prec)
+    keys = (np.arange(contexts, dtype=np.uint64)[:, None] << np.uint64(prec)) + (np.arange(1 << bits, dtype=np.uint64) << np.uint64(prec - bits))
+    first = np.empty((contexts, (1 << bits) + 1), np.uint32)  # per context and bucket: the last entry starting at or before it
+    first[:, :-1] = (np.searchsorted(table_keys, keys.ravel(), side="right") - 1).reshape(contexts, -1)
+    first[:, -1] = group_starts(k) + k - 1
+    x = states.astype(np.uint64)
+    at = group_starts(lane_counts.astype(np.int64)).astype(np.uint64)
+    end = at + lane_counts.astype(np.uint64)
+    words = np.require(words, np.uint32, **plain)
+    cum, freq, sym = np.require(cum, np.uint32, **plain), np.require(freq, np.uint32, **plain), np.require(sym, np.uint16, **plain)
+    predicted, out = np.require(predicted[:m], np.uint16, **plain), np.empty(m, np.uint16)
+    code = lib.oc_ans16_decode(x.ctypes.data, at.ctypes.data, end.ctypes.data, lanes, words.ctypes.data, prec, bits,
+                               base.ctypes.data, shift, mask, ctx_of.ctypes.data, first.ctypes.data, cum.ctypes.data,
+                               freq.ctypes.data, sym.ctypes.data, predicted.ctypes.data, out.ctypes.data, m, int(m == n))
+    if code == 1:
+        raise ValueError("ans16 stream ran out of words (corrupt payload)")
+    if code:
+        raise ValueError("ans16 stream did not return to its initial state (corrupt payload or wrong base)")
+    return out
+
+
+def ans16_decode(base, payload, dtype, stop=None, predicted=None, native=None):
     """The target weights coded in payload; with stop, only the first `stop` of them (cheaper, but unchecked).
-    predicted: what the residuals were taken against, if not base."""
+    predicted: what the residuals were taken against, if not base. native=False: by NumPy even where the C loop
+    could be used (native_ans16); the result is the same."""
     if len(payload) < ANS16_HEAD.size:
         raise ValueError("ans16 payload too short")
     prec, min_context, n, lanes, contexts, tables_zlen, counts_zlen, nwords = ANS16_HEAD.unpack_from(payload, 0)
@@ -1232,6 +1340,10 @@ def ans16_decode(base, payload, dtype, stop=None, predicted=None):
     cum = group_exclusive_cumsum(freq, k).astype(np.uint64)
     freq = freq.astype(np.uint64)
     table_keys = (np.repeat(np.arange(contexts, dtype=np.uint64), k) << np.uint64(prec)) + cum
+    lib = native_ans16() if native is None else None
+    if lib:
+        return native_decode(lib, states, lane_counts, words, n, stop, prec, table_keys, k, cum, freq, sym, base, dtype,
+                             min_context, ctx_ids, base if predicted is None else predicted)
     ctx, used = ans16_contexts(base, dtype, min_context, stop)
     if not np.array_equal(used, ctx_ids):
         raise ValueError("ans16 contexts do not match the base (wrong base or corrupt payload)")
@@ -1705,14 +1817,35 @@ def rank1_parts(payload, n):
     return u, v, memoryview(payload)[RANK1_HEAD.size + 4 * (rows + cols):]
 
 
-def rank1_decode(base, payload, dtype, stop=None, exact=False):
-    """Inverse of rank1_encode. exact: by rank1_predict_exact, without floating point arithmetic."""
+def rank1_decode(base, payload, dtype, stop=None, exact=False, native=None):
+    """Inverse of rank1_encode. exact: by rank1_predict_exact, without floating point arithmetic. native: as for
+    ans16_decode."""
     u, v, coded = rank1_parts(payload, base.size)
     coded = bytes(coded)
     if exact:
-        moved = ans16_decode(base, coded, dtype, stop, predicted=np.zeros(base.size, np.uint16))
+        moved = ans16_decode(base, coded, dtype, stop, predicted=np.zeros(base.size, np.uint16), native=native)
         return (rank1_predict_exact(base, u, v, dtype)[: moved.size] + moved).astype(np.uint16)
-    return ans16_decode(base, coded, dtype, stop, predicted=rank1_predict(base, u, v, dtype))
+    return ans16_decode(base, coded, dtype, stop, predicted=rank1_predict(base, u, v, dtype), native=native)
+
+
+def ans16_region(codec, base, payload, dtype, crc):
+    """The bytes of a whole ans16 or rank1 region, decoded the fast way. Where the C loop is in use and they are not
+    what the region's CRC says (or it refuses the payload), NumPy decodes them again: a fault of that library must
+    never look like damage, nor like a region that does not rebuild. If NumPy then gets them right, the C loop is
+    not used again."""
+    decode = rank1_decode if codec == CODEC_RANK1 else ans16_decode
+    if not native_ans16():
+        return decode(base, payload, dtype).tobytes()
+    try:
+        chunk = decode(base, payload, dtype).tobytes()
+        if zlib.crc32(chunk) == crc:
+            return chunk
+    except ValueError:
+        pass
+    chunk = decode(base, payload, dtype, native=False).tobytes()
+    if zlib.crc32(chunk) == crc:
+        native_erred()
+    return chunk
 
 
 def rank1_region(payload, base, region, crc, where):
@@ -1806,6 +1939,12 @@ def frame_workers():
     return max(1, min(ans16_workers(), 8))
 
 
+def read_workers():
+    """Regions a ModelReader's threads decode at once unless it is told otherwise: up to 4 (measured: with the C
+    decoder, four give nine tenths of what eight give; and a reader should leave a machine room), fewer with OC_WORKERS."""
+    return max(1, min(ans16_workers(), 4))
+
+
 def hash_workers():
     """Threads that hash or check files at once (each file's SHA-256 is one sequence): up to 4, past which the disk
     is the limit, fewer with OC_WORKERS."""
@@ -1823,14 +1962,12 @@ def _ans16_encode_job(job):
 
 
 def _ans16_decode_job(job):
-    container_path, payload_offset, payload_len, base_path, base_offset, base_dtype, length, dtype, codec = job
+    container_path, payload_offset, payload_len, base_path, base_offset, base_dtype, length, dtype, codec, crc = job
     with open(container_path, "rb") as f:
         f.seek(payload_offset)
         payload = f.read(payload_len)
     base = base_prediction(base_path, base_offset, length // 2, base_dtype, dtype)
-    if codec == CODEC_RANK1:
-        return rank1_decode(base, payload, dtype).tobytes()
-    return ans16_decode(base, payload, dtype).tobytes()
+    return ans16_region(codec, base, payload, dtype, crc)
 
 
 # ----------------------------------------------------------------------------------------------- blobs
@@ -2186,20 +2323,25 @@ class NewFilePack:
 _OPEN = {}  # pack file path -> its FilePack, opened once for the program's run
 
 
-def open_pack(path):
+def open_pack(path, shared=True):
     """The pack at `path`: a pack folder (FolderPack) or a pack file (FilePack). ValueError if it is neither, or a
-    pack of another format."""
+    pack of another format. shared=False: a pack file is opened for the caller alone, who closes it (ModelReader)."""
     if is_oczip(path) and os.path.isfile(path):
         key = os.path.normcase(os.path.abspath(path))
-        if key not in _OPEN:
-            _OPEN[key] = FilePack(path)
-        p = _OPEN[key]
+        if not shared:
+            p = FilePack(path)
+        else:
+            if key not in _OPEN:
+                _OPEN[key] = FilePack(path)
+            p = _OPEN[key]
     elif os.path.isdir(path):
         p = FolderPack(path)
     else:
         raise ValueError(f"not a pack folder or a pack file ({OCZIP})")
     problem = marker_problem(p)
     if problem:
+        if not shared and isinstance(p, FilePack):
+            p.close()
         raise ValueError(problem)
     return p
 
@@ -2286,9 +2428,9 @@ def all_manifests(p, problems=None):
     return manifests
 
 
-def model_named(manifests, given, p):
+def find_model(manifests, given):
     """The name of the model `given` names: its name (Org/Name), or its manifest's file name (Org__Name, with or
-    without .json), ignoring case if that leaves only one; stops if no model is named so."""
+    without .json), ignoring case if that leaves only one; None if no model is named so."""
     if given in manifests:
         return given
     stem = given[:-5] if given.lower().endswith(".json") else given
@@ -2296,6 +2438,14 @@ def model_named(manifests, given, p):
         found = [n for n in manifests if same(n)]
         if len(found) == 1:
             return found[0]
+    return None
+
+
+def model_named(manifests, given, p):
+    """find_model; stops if no model is named so."""
+    found = find_model(manifests, given)
+    if found is not None:
+        return found
     sys.exit(f"no model named {given!r} in {p.root}" + (f" (it holds {', '.join(sorted(manifests)[:6])}"
                                                          f"{', ...' if len(manifests) > 6 else ''})" if manifests else ""))
 
@@ -2332,23 +2482,39 @@ _HEADERS = {}  # span -> (header, frames, region offsets)
 _FRAMES = {}  # (span, region index) -> decoded region, least recently used first
 _INTACT = set()  # (pack root, sha) of blobs found intact in this run, with every blob they are coded against
 _BASE_CACHE = {}  # (pack root, sha) -> restored base file that pack keeps until it has checked the delta
+_CACHE = threading.Lock()  # held for every look at _HEADERS, _FRAMES and _GATES: a ModelReader is read by several threads
+_GATES = {}  # (span, region index) -> [the lock of the thread decoding that region, threads at it]
+_IN_TURN = threading.Lock()  # readers' threads decode ans16, rank1 and quant regions one at a time: it is NumPy in
+# small steps, which holds the interpreter, so several at once only get in each other's way (measured, 2026-12-16)
 
 
-def forget_cached_reads():
-    """Drop what was read and checked; needed once a blob of the pack has changed."""
-    _HEADERS.clear()
-    _FRAMES.clear()
-    _INTACT.clear()
+def forget_cached_reads(root=None):
+    """Drop what was read and checked (root: of the pack there only); needed once a blob of the pack has changed."""
+    with _CACHE:
+        if root is None:
+            _HEADERS.clear()
+            _FRAMES.clear()
+            _INTACT.clear()
+            return
+        inside = lambda path: path == root or path.startswith(os.path.join(root, ""))  # noqa: E731
+        for span in [s for s in _HEADERS if inside(s[0])]:
+            del _HEADERS[span]
+        for key in [k for k in _FRAMES if inside(k[0][0])]:
+            del _FRAMES[key]
+        _INTACT.difference_update([k for k in _INTACT if k[0] == root])
 
 
 def container_index(span):
     """(header, frames, region offsets) of the container at span (path, start, size), checked (read_container)."""
-    if span not in _HEADERS:
+    with _CACHE:
+        found = _HEADERS.get(span)
+    if found is None:
         path, start, size = span
         with open(path, "rb") as f:
             header, frames = read_container(f, start, size)
-        _HEADERS[span] = header, frames, [r["offset"] for r in header["regions"]]
-    return _HEADERS[span]
+        with _CACHE:
+            found = _HEADERS.setdefault(span, (header, frames, [r["offset"] for r in header["regions"]]))
+    return found
 
 
 def blob_header(p, sha):
@@ -2393,7 +2559,38 @@ def blob_problem(p, sha, span=None, trail=()):
     return None
 
 
-STANDALONE = 0x80  # frame codec flag: this region of a delta was stored without using the base
+def chain_problem(p, sha, sound, trail=()):
+    """blob_problem from the headers alone, for a read that hashes no blob first (cat, ModelReader) and so meets
+    damage inside a frame only when it decodes it (its CRC): None if the blob of the file `sha` and every blob it is
+    coded against are there, well formed and naming their files, each base holding the bytes it is named with, without
+    a cycle; else what is wrong. sound: the (pack root, sha) found so before, added to."""
+    if sha in trail:
+        return "cyclic reference between blobs"
+    if len(trail) > MAX_REFERENCE_DEPTH:
+        return "reference chain too deep"
+    if (p.root, sha) in sound:
+        return None
+    try:
+        header = container_index(p.blob_span(sha))[0]
+    except FileNotFoundError:
+        return "its blob is missing from the pack"
+    except OSError as e:
+        return f"its blob cannot be read ({e.strerror or e})"
+    except ValueError as e:
+        return f"its blob is malformed ({e})"
+    if header["sha256"] != sha:
+        return "its blob is the blob of another file"
+    for base in header["bases"]:
+        problem = chain_problem(p, base["sha256"], sound, trail + (sha,))
+        if not problem and container_index(p.blob_span(base["sha256"]))[0]["original_size"] != base["size"]:
+            problem = f"it holds another number of bytes than the {base['size']} it is named with"
+        if problem:
+            return f"{base_text(base)}, which it is coded against: {problem}"
+    sound.add((p.root, sha))
+    return None
+
+
+STANDALONE = 0x80 # frame codec flag: this region of a delta was stored without using the base
 
 
 def iter_blob_bytes(p, sha, span=None, depth=0):
@@ -2410,8 +2607,8 @@ def iter_blob_bytes(p, sha, span=None, depth=0):
         regions = header["regions"]
         base_paths, owned = base_paths_for(p, header["bases"], depth)
         jobs = [
-            (path, start + off, plen, base_paths[r["base"][0]], r["base"][1], r.get("base_dtype"), r["length"], r["dtype"], codec)
-            for r, (codec, _, off, plen, _) in ((r, fr) for r, fr in zip(regions, frames) if fr) if codec in (CODEC_ANS16, CODEC_RANK1)
+            (path, start + off, plen, base_paths[r["base"][0]], r["base"][1], r.get("base_dtype"), r["length"], r["dtype"], codec, crc)
+            for r, (codec, _, off, plen, crc) in ((r, fr) for r, fr in zip(regions, frames) if fr) if codec in (CODEC_ANS16, CODEC_RANK1)
         ]
         pool = worker_pool(ans16_workers()) if jobs else None
         bases = [open(b, "rb") for b in base_paths]
@@ -2594,8 +2791,11 @@ def blob_restores(p, sha, size, span=None, counted=False):
     return None
 
 
-def read_range(p, sha, start, length, depth=0):
-    """Bytes [start, start + length) of the file blob `sha` stores, without restoring the rest of it."""
+def read_range(p, sha, start, length, depth=0, whole=False):
+    """Bytes [start, start + length) of the file blob `sha` stores, without restoring the rest of it: only the regions
+    that range lies in are decoded, and of what they are coded against only the bytes they need, down the chain.
+    Nothing is written anywhere. whole: every region met is decoded whole (region_bytes), so checked and kept.
+    Threads may read at once."""
     if depth > MAX_REFERENCE_DEPTH:
         raise ValueError("reference chain too deep (cyclic references?)")
     span = p.blob_span(sha)
@@ -2609,57 +2809,104 @@ def read_range(p, sha, start, length, depth=0):
             break
         a, b = max(start - region["offset"], 0), min(end - region["offset"], region["length"])
         if b > a:
-            parts.append(region_bytes(p, span, i, a, b, depth))
+            parts.append(region_bytes(p, span, i, a, b, depth, whole))
     return b"".join(parts)
 
 
-def region_base(p, header, region, depth):
+def region_base(p, header, region, depth, whole=False):
     """The base bytes (before any dtype conversion) a delta region was coded against."""
     index, offset = region["base"]
-    return read_range(p, header["bases"][index]["sha256"], offset, base_length(region), depth + 1)
+    return read_range(p, header["bases"][index]["sha256"], offset, base_length(region), depth + 1, whole)
 
 
-def region_bytes(p, span, i, a, b, depth):
-    """Bytes a..b (counted from the region's start) of region i of the container at span."""
+def kept_frame(key):
+    """The decoded region `key` (span, region index) if it is kept, now the most recently used; else None."""
+    with _CACHE:
+        chunk = _FRAMES.pop(key, None)
+        if chunk is not None:
+            _FRAMES[key] = chunk
+        return chunk
+
+
+@contextlib.contextmanager
+def frame_gate(key):
+    """Held by the thread that decodes the region `key` to keep it: another that wants it waits here and then finds
+    it kept, rather than decoding it too. A thread holding one waits for nothing else (what a region is coded against
+    is read before), so no two can wait for each other."""
+    with _CACHE:
+        gate = _GATES.setdefault(key, [threading.Lock(), 0])
+        gate[1] += 1
+    try:
+        with gate[0]:
+            yield
+    finally:
+        with _CACHE:
+            gate[1] -= 1
+            if not gate[1]:
+                del _GATES[key]
+
+
+def region_bytes(p, span, i, a, b, depth, whole=False):
+    """Bytes a..b (counted from the region's start) of region i of the container at span. A region decoded whole is
+    checked against its CRC and kept (FRAME_CACHE_BYTES of them, the least recently used going first); the first
+    values of an ans16 region are decoded alone, unchecked, where they are all that is asked for (pack sampling a
+    base), unless `whole`."""
     header, frames, _ = container_index(span)
     if frames[i] is None:
         raise ValueError(f"{span[0]}: region at {header['regions'][i]['offset']} is not kept (a partial blob)")
     region, (codec, raw_len, off, plen, crc) = header["regions"][i], frames[i]
     key = (span, i)
-    if key in _FRAMES:
-        _FRAMES[key] = chunk = _FRAMES.pop(key)  # now the most recently used
+    chunk = kept_frame(key)
+    if chunk is not None:
         return chunk[a:b]
-    with open(span[0], "rb") as f:
-        f.seek(span[1] + off)
-        payload = f.read(plen)
+
+    def payload():
+        with open(span[0], "rb") as f:
+            f.seek(span[1] + off)
+            return f.read(plen)
+
+    base = None
+    if codec in (CODEC_ANS16, CODEC_RANK1, CODEC_QUANT) or ("base" in region and not codec & STANDALONE):
+        base = region_base(p, header, region, depth, whole)
     if codec in (CODEC_ANS16, CODEC_RANK1):
-        base = prediction_from_bytes(region_base(p, header, region, depth), region.get("base_dtype"), region["dtype"])
-        stop = -(-b // 2)
+        base = prediction_from_bytes(base, region.get("base_dtype"), region["dtype"])
         decode = rank1_decode if codec == CODEC_RANK1 else ans16_decode
-        chunk = decode(base, payload, region["dtype"], stop if stop < raw_len // 2 else None).tobytes()
-        if len(chunk) < raw_len:  # a prefix only: nothing to check it against, so it is not cached either
+        stop = -(-b // 2)
+        if stop < raw_len // 2 and not whole:  # a prefix only: nothing to check it against, so it is not kept either
+            return decode(base, payload(), region["dtype"], stop).tobytes()[a:b]
+    with frame_gate(key):
+        chunk = kept_frame(key)
+        if chunk is not None:  # another thread decoded it meanwhile
             return chunk[a:b]
-        if codec == CODEC_RANK1 and zlib.crc32(chunk) != crc:
-            chunk, inexact = rank1_region(payload, base, region, crc, span[0])
-            if inexact:
-                return chunk[a:b]
-    elif codec == CODEC_QUANT:
-        chunk, inexact = quant_region(payload, raw_len, region, region_base(p, header, region, depth), crc, span[0])
-        if inexact:
-            return chunk[a:b]
-    else:
-        chunk = decode_payload(codec & ~STANDALONE, payload, raw_len, region_planes_dtype(region))
-        if "base" in region and not codec & STANDALONE:
-            base = region_base(p, header, region, depth)
-            if "base_dtype" in region:
-                base = prediction_from_bytes(base, region["base_dtype"], region["dtype"]).tobytes()
-            chunk = xor_bytes(chunk, base)
-    if len(chunk) != raw_len or zlib.crc32(chunk) != crc:
-        raise ValueError(f"{span[0]}: region at {region['offset']} failed its CRC check")
-    _FRAMES[key] = chunk
-    total = sum(len(c) for c in _FRAMES.values())
-    while total > FRAME_CACHE_BYTES and len(_FRAMES) > 1:
-        total -= len(_FRAMES.pop(next(iter(_FRAMES))))
+        coded = payload()
+        # NumPy in small steps holds the interpreter (the C loop of ans16 does not): one such region at a time. Then
+        # the reader's own limit of regions decoded at once (ModelReader's threads). In this order, and what the
+        # region is coded against was read before: a thread waiting here holds nothing another waits for but its gate.
+        slow = whole and (codec == CODEC_QUANT or (codec in (CODEC_ANS16, CODEC_RANK1) and not native_ans16()))
+        with _IN_TURN if slow else contextlib.nullcontext(), getattr(p, "turns", None) or contextlib.nullcontext():
+            if codec in (CODEC_ANS16, CODEC_RANK1):
+                chunk = ans16_region(codec, base, coded, region["dtype"], crc)
+                if codec == CODEC_RANK1 and zlib.crc32(chunk) != crc:
+                    chunk, inexact = rank1_region(coded, base, region, crc, span[0])
+                    if inexact:
+                        return chunk[a:b]
+            elif codec == CODEC_QUANT:
+                chunk, inexact = quant_region(coded, raw_len, region, base, crc, span[0])
+                if inexact:
+                    return chunk[a:b]
+            else:
+                chunk = decode_payload(codec & ~STANDALONE, coded, raw_len, region_planes_dtype(region))
+                if base is not None:
+                    if "base_dtype" in region:
+                        base = prediction_from_bytes(base, region["base_dtype"], region["dtype"]).tobytes()
+                    chunk = xor_bytes(chunk, base)
+            if len(chunk) != raw_len or zlib.crc32(chunk) != crc:
+                raise ValueError(f"{span[0]}: region at {region['offset']} failed its CRC check")
+        with _CACHE:
+            _FRAMES[key] = chunk
+            total = sum(len(c) for c in _FRAMES.values())
+            while total > FRAME_CACHE_BYTES and len(_FRAMES) > 1:
+                total -= len(_FRAMES.pop(next(iter(_FRAMES))))
     return chunk[a:b]
 
 
@@ -3759,6 +4006,26 @@ def lock_archive(archive_root, exclusive, skip=False):
     if skip:
         say("not locking the pack folder (--no-lock): nothing may change it while this runs")
         return
+    try:
+        fd = take_lock(archive_root, exclusive)
+    except PackBusy:
+        fail("busy", "the pack folder is in use by another command: run this when it has finished" if exclusive else
+             "the pack folder is being changed by another pack, remove, rename or rebase: run this when it has finished")
+    except OSError as e:
+        sys.exit(f"cannot lock the pack folder ({os.path.join(archive_root, LOCK_NAME)}: {e.strerror or e})" + ("" if exclusive else
+                 "; if you are sure nothing changes the archive while this runs, add --no-lock"))
+    if fd is not None:
+        _HELD_LOCK.append(fd)
+
+
+class PackBusy(Exception):
+    """take_lock: another program holds the pack folder's lock."""
+
+
+def take_lock(archive_root, exclusive):
+    """The pack folder's lock file, open and locked (closing it lets the lock go); None where a shared lock cannot
+    be taken but the system reports the volume read-only (nothing can change the pack then). PackBusy if another
+    holds the lock (never waits); OSError if it cannot be locked at all."""
     path = os.path.join(archive_root, LOCK_NAME)
     fd = None
     try:
@@ -3770,18 +4037,16 @@ def lock_archive(archive_root, exclusive, skip=False):
         if fd is None:
             fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         locked = _try_lock(fd, exclusive)
-    except OSError as e:
+    except OSError:
         if fd is not None:
             os.close(fd)
         if not exclusive and read_only_volume(archive_root):
-            return  # read-only media: nothing can change the archive
-        sys.exit(f"cannot lock the pack folder ({path}: {e.strerror or e})" + ("" if exclusive else
-                 "; if you are sure nothing changes the archive while this runs, add --no-lock"))
+            return None  # read-only media: nothing can change the archive
+        raise
     if not locked:
         os.close(fd)
-        fail("busy", "the pack folder is in use by another command: run this when it has finished" if exclusive else
-             "the pack folder is being changed by another pack, remove, rename or rebase: run this when it has finished")
-    _HELD_LOCK.append(fd)
+        raise PackBusy
+    return fd
 
 
 def holds(folder, path):
@@ -4207,6 +4472,257 @@ def cmd_restore(args):
         event="summary", model=name, files=len(plan), dest=args.dest_dir)
     if inexact:
         fail("inexact", f"{len(inexact)} file(s) are NOT the originals (--accept-inexact): {', '.join(inexact[:5])}")
+
+
+# ----------------------------------------------------------------------------------------------- reading ranges
+#
+# A file's bytes straight from the pack, without restoring it anywhere: `cat` for a command line, open_model() for a
+# program that imports this file. These two, with ModelReader's files(), read() and close() and ReadError, are what
+# another program may build on (docs/usage.md); every other name here may change with any version.
+#
+# No blob is hashed first, as restore does: a read costs the regions it touches and no more, whatever the file's size.
+# What is checked is the structure, from the headers (chain_problem), then every region decoded, by its CRC. Bytes
+# that arrive are right or the read fails; that a whole file is the original is for verify, or for whoever gets it,
+# to tell by its SHA-256 (cat without --range does compare it, having written every byte).
+
+CAT_STEP = 16 << 20  # bytes cat --range writes at a time
+
+
+class ReadError(Exception):
+    """open_model() or ModelReader.read() cannot give the bytes. code, one of ERROR_CODES: "busy" (the pack folder is
+    being changed: try later), "damaged" (the pack: see verify), "inexact" (a quantized tensor's stored bytes are
+    intact but do not rebuild on this machine; another may), or "other". The text is for people."""
+
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+class _Places:
+    """A pack whose blobs are looked up once (nothing changes it while a ModelReader holds its lock), and how many
+    regions its reader's threads may decode at once (region_bytes)."""
+
+    def __init__(self, p, threads):
+        self.p, self.root, self.spans, self.turns = p, p.root, {}, threading.BoundedSemaphore(threads)
+
+    def blob_span(self, sha):
+        span = self.spans.get(sha)
+        if span is None:
+            span = self.spans[sha] = self.p.blob_span(sha)
+        return span
+
+
+def read_problem(p, entry, sound):
+    """None if the file of the manifest entry can be read by ranges as far as its blobs' headers tell (chain_problem),
+    else what is wrong."""
+    problem = chain_problem(p, entry["sha256"], sound)
+    if not problem and blob_header(p, entry["sha256"])["original_size"] != entry["size"]:
+        problem = "its blob holds another number of bytes than the pack lists for it"
+    return problem
+
+
+class ModelReader:
+    """The files of one model of a pack, read by byte ranges (open_model). Any number of threads may call read() at
+    once; it starts none of its own, and of those calling, at most `threads` decode a region at a time (the others
+    wait their turn, or take what is kept already). While it is open it holds the pack folder's shared lock, as restore does while it runs: pack, remove,
+    rename and rebase are refused there ("busy") until close(), other readers are not. A pack file is not locked."""
+
+    def __init__(self, pack, model, lock=True, threads=None):
+        self._p = self._own = self._lock = None
+        if threads is None:
+            try:
+                threads = read_workers()
+            except SystemExit as e:
+                raise ReadError("other", str(e.code)) from None
+        if not isinstance(threads, int) or isinstance(threads, bool) or threads < 1:
+            raise ValueError(f"threads must be a whole number of at least 1, not {threads!r}")
+        self.threads = threads
+        try:
+            try:
+                p = open_pack(pack, shared=False)
+            except (OSError, ValueError) as e:
+                raise ReadError("other", f"cannot open {pack}: {e.strerror if isinstance(e, OSError) and e.strerror else e}") from None
+            self._own = p if isinstance(p, FilePack) else None
+            if isinstance(p, FolderPack) and lock:
+                try:
+                    self._lock = take_lock(p.root, exclusive=False)
+                except PackBusy:
+                    raise ReadError("busy", f"the pack folder {p.root} is being changed by a pack, remove, rename or rebase: "
+                                            "open it when that has finished") from None
+                except OSError as e:
+                    raise ReadError("other", f"cannot lock the pack folder {p.root} ({e.strerror or e}); lock=False reads it "
+                                             "unlocked, which is safe only if nothing changes it meanwhile") from None
+            forget_cached_reads(p.root)  # it may have changed since this program last read it
+            unread = []
+            manifests = all_manifests(p, unread)
+            name = find_model(manifests, model)
+            if name is None:
+                raise LookupError(f"no model named {model!r} in {p.root}" + (
+                    f" ({len(unread)} manifest(s) there cannot be read, e.g. {unread[0][0]}: {unread[0][1]})" if unread else ""))
+        except BaseException:
+            self.close()
+            raise
+        self.name, self.pack = name, p.root
+        self._files = {e["path"]: e for e in manifests[name]["files"]}
+        self._sound = set()
+        self._p = _Places(p, threads)
+
+    def files(self):
+        """[{"path", "size", "sha256"}] of the model's files, in the manifest's order; the SHA-256 is the original file's."""
+        return [{"path": e["path"], "size": e["size"], "sha256": e["sha256"]} for e in self._files.values()]
+
+    def read(self, path, start=0, length=None):
+        """The bytes [start, start + length) of the file `path` (as files() names it; length None: to its end), cut at
+        the file's end as a file's read() is. Only the regions the range lies in are decoded (64 MiB each as packed by
+        default), each checked by its CRC and kept for the next read (FRAME_CACHE_BYTES in all); a delta's base is
+        read the same way, so nothing is written anywhere. LookupError if the model has no such file, ValueError for
+        a negative start or length, ReadError if the pack does not give the bytes, OSError as the system raises it."""
+        p, entry = self._p, self._files.get(path)
+        if p is None:
+            raise ValueError("this reader is closed")
+        if entry is None:
+            raise LookupError(f"{self.name} has no file {path!r} (paths as files() lists them, with \"/\")")
+        for value in (start, length):
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+                raise ValueError(f"start and length must be whole numbers, 0 or more, not {value!r}")
+        length = max(0, min(entry["size"] - start, entry["size"] if length is None else length))
+        if not length:
+            return b""
+        _QUIET.on = True
+        try:
+            if (p.root, entry["sha256"]) not in self._sound:
+                problem = read_problem(p, entry, self._sound)
+                if problem:
+                    raise ReadError("damaged", f"cannot read {path}: {problem}")
+            data = read_range(p, entry["sha256"], start, length, whole=True)
+        except (FileNotFoundError, ValueError) as e:
+            inexact = isinstance(e, InexactRegion) or isinstance(e.__cause__, InexactRegion)
+            raise ReadError("inexact" if inexact else "damaged", f"cannot read {path}: {e}") from None
+        except (ReadError, OSError, MemoryError):
+            raise
+        except Exception as e:  # nothing a pack holds should get here: a refusal all the same, not an error of any kind
+            raise ReadError("other", f"cannot read {path}: {type(e).__name__}: {e}") from e
+        finally:
+            _QUIET.on = False
+        if len(data) != length:
+            raise ReadError("damaged", f"cannot read {path}: its blob gave {len(data)} bytes of the {length} asked for")
+        return data
+
+    def close(self):
+        """Let the pack folder's lock go (and close the pack file). Reads still running must have ended."""
+        self._p = None
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
+        if self._own is not None:
+            self._own.close()
+            self._own = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+def open_model(pack, model, lock=True, threads=None):
+    """A ModelReader of the model `model` (its name, Org/Name, or its manifest's file name, Org__Name) of the pack
+    folder or pack file at `pack`; close() it, or use it in a with statement. lock=False does not lock a pack folder:
+    only where it cannot be locked and nothing changes it meanwhile (as --no-lock). threads: how many regions the
+    threads that call read() may decode at once, so about how many CPUs this reader takes at most (default: 4, or
+    fewer if there are fewer CPUs or OC_WORKERS is lower; a number given here is taken as it is). ReadError (code "busy") if the
+    pack folder is being changed, (code "other") if it cannot be opened; LookupError if it holds no model named so.
+
+        with open_model("/packs/family", "Org/Name") as reader:
+            for f in reader.files():
+                head = reader.read(f["path"], 0, 1 << 20)
+
+    Nothing here starts worker processes, so the calling script needs no `if __name__ == "__main__"` for it."""
+    return ModelReader(pack, model, lock, threads)
+
+
+def byte_range(text, size):
+    """(start, length) of the bytes `text` names in a file of `size` bytes, as an HTTP Range does: START-END (both
+    counted), START- (to the end) or -N (the last N); an end past the file's is the file's. ValueError if it is none
+    of these, or names no byte of the file."""
+    m = re.fullmatch(r"([0-9]{0,19})-([0-9]{0,19})", text)
+    if not m or not (m[1] or m[2]):
+        raise ValueError(f"not a range of bytes: {text!r} (START-END, both counted; START- to the end; -N the last N)")
+    if m[1]:
+        start, end = int(m[1]), min(int(m[2]), size - 1) if m[2] else size - 1
+    else:
+        start, end = max(0, size - int(m[2])), size - 1
+    if start >= size or end < start:
+        raise ValueError(f"the range {text} names no byte of the file, which has {size}")
+    return start, end - start + 1
+
+
+def cmd_cat(args):
+    """Write one file of a model, or a range of its bytes, to stdout; whatever else is said goes to stderr. The whole
+    file is decoded as restore decodes it (several regions at once; what a delta is coded against restored into a
+    temporary file first) and its SHA-256 compared at the end; a range is read as ModelReader reads it."""
+    p = pack_for_reading(args.pack, args.no_lock)
+    manifests = all_manifests(p, [])  # only this model's manifest has to be sound
+    name = model_named(manifests, args.model, p)
+    entry = next((e for e in manifests[name]["files"] if e["path"] == args.path), None)
+    if entry is None:
+        sys.exit(f"{name} has no file {args.path!r} (paths as the pack lists them, with \"/\")")
+    sha, size = entry["sha256"], entry["size"]
+    try:
+        start, length = (0, size) if args.range is None else byte_range(args.range, size)
+    except ValueError as e:
+        sys.exit(str(e))
+    problem = read_problem(p, entry, set())
+    if problem:
+        fail("damaged", f"cannot read {args.path}: {problem}")
+    out, written = sys.stdout.buffer, 0
+
+    def write(chunk=None):
+        """Write the chunk (None: what the stream still holds). A full disk is the caller's to report (main); any
+        other failure means that what read the output is gone."""
+        try:
+            out.flush() if chunk is None else out.write(chunk)
+        except OSError as e:
+            if e.errno == errno.ENOSPC:
+                raise
+            with contextlib.suppress(OSError):  # so that Python, flushing stdout as it ends, does not fail once more
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            fail("cancelled", f"stopped: what was reading the output went away ({e.strerror or e})")
+
+    PROGRESS.begin(f"reading {name}", length, args.path)
+    try:
+        if args.range is None:
+            h = hashlib.sha256()
+            for chunk in iter_blob_bytes(p, sha):
+                write(chunk)
+                h.update(chunk)
+                written += len(chunk)
+                PROGRESS.add(len(chunk))
+            write()
+            if written != size or h.hexdigest() != sha:
+                fail("damaged", f"the bytes written are NOT those of {args.path}: their SHA-256 is not the original's")
+        else:
+            while written < length:
+                chunk = read_range(p, sha, start + written, min(CAT_STEP, length - written), whole=True)
+                if not chunk:
+                    fail("damaged", f"cannot read {args.path}: its blob ends before the file does")
+                write(chunk)
+                written += len(chunk)
+                PROGRESS.add(len(chunk))
+            write()
+    except (FileNotFoundError, ValueError) as e:
+        inexact = isinstance(e, InexactRegion) or isinstance(e.__cause__, InexactRegion)
+        fail("inexact" if inexact else "damaged",
+             f"cannot read {args.path}: {e}" + (f" ({written} bytes of it were written before)" if written else ""))
+    except (OSError, MemoryError):
+        raise
+    except Exception as e:  # nothing a pack holds should get here: a refusal all the same, as restore's
+        fail("other", f"cannot read {args.path}: {type(e).__name__}: {e}")
+    PROGRESS.end()
 
 
 # ----------------------------------------------------------------------------------------------- verify
@@ -5368,7 +5884,8 @@ class ShowVersion(argparse.Action):
         super().__init__(option_strings, dest, nargs=0, **kwargs)
 
     def __call__(self, parser, *_):
-        print(f"{version_text('OverCompressing CLI', VERSION, __file__)}, format {FORMAT_VERSION}")
+        native_ans16()
+        print(f"{version_text('OverCompressing CLI', VERSION, __file__)}, format {FORMAT_VERSION}\nans16 decoder: {NATIVE['state']}")
         parser.exit()
 
 
@@ -5394,7 +5911,7 @@ def read_lists(args):
 
 
 def main():
-    global JSON_OUT, REBUILD_QUANTIZED, REBUILD_RANK1
+    global JSON_OUT, DATA_OUT, REBUILD_QUANTIZED, REBUILD_RANK1
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--json", action="store_true",
                         help="print every result line (and progress line) as a JSON object {\"event\", \"text\", ...}")
@@ -5489,6 +6006,18 @@ def main():
     s.add_argument("--no-lock", **no_lock)
     s.set_defaults(func=cmd_restore)
 
+    s = sub.add_parser("cat", parents=[common], help="write one file of a model, or a range of its bytes, to standard "
+                                                     "output, without restoring it anywhere")
+    s.add_argument("pack", help=f"a pack folder or a pack file ({OCZIP})")
+    s.add_argument("model", help="the model's name (Org/Name)")
+    s.add_argument("path", help="the file's path as the pack lists it")
+    s.add_argument("--range", metavar="START-END",
+                   help="only these bytes, counted from 0, both ends included, as in an HTTP Range (START- to the end; "
+                        "--range=-N the last N): only the regions they lie in are decoded, and nothing is written but "
+                        "the output")
+    s.add_argument("--no-lock", **no_lock)
+    s.set_defaults(func=cmd_cat)
+
     s = sub.add_parser("remove", parents=[common], help="remove models (or files of a model) from a pack folder: only "
                                                         "what no remaining model needs is deleted")
     s.add_argument("pack", metavar="pack_folder")
@@ -5547,7 +6076,7 @@ def main():
     s.set_defaults(func=cmd_export)
 
     args = p.parse_args()
-    JSON_OUT = args.json
+    JSON_OUT, DATA_OUT = args.json, args.cmd == "cat"
     REBUILD_QUANTIZED = not getattr(args, "no_quant", False)
     REBUILD_RANK1 = not getattr(args, "no_rank1", False)
     for stream in (sys.stdout, sys.stderr):  # a name the console's code page lacks must not stop the program
@@ -5569,7 +6098,8 @@ def main():
     except SystemExit as e:
         PROGRESS.end()
         if JSON_OUT and isinstance(e.code, str):
-            print(json.dumps({"event": "error", "code": getattr(e, "kind", "other"), "text": e.code}), flush=True)
+            print(json.dumps({"event": "error", "code": getattr(e, "kind", "other"), "text": e.code}),
+                  file=sys.stderr if DATA_OUT else sys.stdout, flush=True)
             raise SystemExit(1) from None
         raise
     finally:

@@ -275,6 +275,68 @@ One thread: 79 → 83 MB/s compressing, 242 → 362 MB/s decompressing.
 | 15 | 97.82 % | 92 MiB/s |
 | 19 (default for text/metadata) | 97.76 % | 6.3 MiB/s |
 
+## Reading by ranges (CLI 0.8, Qwen2.5-0.5B family)
+
+`open_model` and `cat --range` decode only the regions a range lies in. Measured 2026-12-16 on a pack of five models
+of four publishers (Qwen, mazdaypci, saidutta69, mradermacher), each weight file 942 MiB (the GGUFs 379 and
+506 MiB), pack and sources in the system's file cache, 16 CPU threads; every read was compared with the source file
+(60 ranges per file, and the whole file by its SHA-256). Reads are `reader.read` of 32 MiB, in one process.
+
+| file, how it is stored | 32 MiB, nothing kept | the same again | whole file, one thread | eight threads at once |
+|---|---|---|---|---|
+| Qwen2.5-0.5B, byte planes | 0.14 s | 16 ms | 232 MiB/s | 440 MiB/s |
+| Qwen2.5-0.5B-Instruct, ans16 against it | 1.9 s | 10 ms | 19 MiB/s | 15 MiB/s |
+| heretic, ans16 and rank1 against Instruct | 3.8 s | 11 ms | 11 MiB/s | — |
+| mazdaypci fine-tune, ans16 against Instruct | 3.4 s | 10 ms | 10 MiB/s | 9 MiB/s |
+| Q4_K_M GGUF, quant against Instruct | 1.6 s | 11 ms | 14 MiB/s | 9 MiB/s |
+| Q8_0 GGUF, quant against Instruct | 4.9 s | 22 ms | 8 MiB/s | — |
+
+Byte planes and zstd gain from threads; ans16, rank1 and quant do not: they are NumPy in small steps, which holds the
+interpreter. Eight threads decoding them at once were slower in all than one (the Instruct file: 12 MiB/s against 19;
+the fine-tune of it: 5 against 10), so a reader's threads now decode such regions one at a time, and several readers
+get what one gets. A file coded against a file that is itself a delta pays for both decodings. A region is decoded
+whole whatever part of it is asked for: at most 64 MiB of byte planes, 16 MiB of ans16.
+
+A whole file is faster through `cat` without `--range`, which decodes as `restore` does, ans16 in one process per CPU:
+
+| whole file to a pipe | `cat` | first byte after | `restore` to disk |
+|---|---|---|---|
+| Qwen2.5-0.5B | 3.0 s (319 MiB/s) | 0.8 s | 3.2 s |
+| Qwen2.5-0.5B-Instruct | 14.3 s (66 MiB/s) | 5.4 s | 15.3 s |
+| mazdaypci fine-tune | 26.4 s (36 MiB/s) | 18.0 s | 31.9 s |
+
+The wait for the first byte of a delta is its base being restored into `OC_TMP` first. `cat --range` of 32 MiB of
+the Instruct file, as a new process each time, took 4.1 s: a server should keep a reader open instead.
+
+With the optional C decoder (`tools/ans16_native.c`, built with MSVC `/O2`), the same reads, NumPy alone → with it:
+
+| file, how it is stored | 32 MiB, nothing kept | whole file, one thread | eight threads at once |
+|---|---|---|---|
+| Qwen2.5-0.5B-Instruct, ans16 | 1.9 → 0.58 s | 19 → 77 MiB/s | 15 → 140 MiB/s |
+| heretic, ans16 and rank1 | 3.8 → 0.62 s | 11 → 62 MiB/s | 145 MiB/s |
+| mazdaypci fine-tune, ans16 | 3.4 → 0.62 s | 10 → 57 MiB/s | 9 → 121 MiB/s |
+| Q4_K_M GGUF, quant | 1.6 → 0.72 s | 14 → 32 MiB/s | 9 → 35 MiB/s |
+| Q8_0 GGUF, quant | 4.9 → 1.6 s | 8 → 24 MiB/s | 29 MiB/s |
+
+One 16 MiB ans16 region alone, its base's bytes in hand: 0.58 s → 0.08 s (28 → 201 MiB/s); what is left of a read is
+mostly the base's own decoding and, for the GGUFs, the rebuilding of the quantized values, both NumPy. Threads now
+gain on deltas, since the C loop does not hold the interpreter. Whole files: `cat` of the Instruct file 14.3 → 6.7 s
+(first byte after 3.7 s), of the mazdaypci fine-tune 26.4 → 10.1 s; `restore` 15.3 → 7.1 s and 31.9 → 10.3 s;
+`cat --range` of 32 MiB as a new process 4.1 → 1.2 s. Every file was again compared with its source, and both
+decoders give the same bytes for 300 damaged payloads too (`test_ans16.py`).
+
+A reader decodes at most `threads` regions at once (`open_model(..., threads=N)`; 4 unless told otherwise). Eight
+callers reading eight places of a file, with the C decoder, in MiB/s:
+
+| file | `threads=1` | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Qwen2.5-0.5B-Instruct, ans16 | 62 | 100 | 137 | 152 |
+| mazdaypci fine-tune, ans16 | 51 | 84 | 112 | 129 |
+| Q4_K_M GGUF, quant | 21 | 33 | 39 | 39 |
+
+Four give about nine tenths of what eight give, hence the default. With NumPy alone the number makes no difference
+to deltas (16 MiB/s whatever it is).
+
 ## Integrity and failure tests
 
 | test | result |
