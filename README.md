@@ -82,7 +82,7 @@ stands alone (42.0 %).
 | BF16 / F16 / F32 / FP8 safetensors and GGUF | quantized files on their own (95–97 %) |
 | families: Base → Instruct → community fine-tunes | Q5_0, Q5_1, IQ and other quantized types: not rebuilt from their float weights |
 | a GGUF beside the safetensors of the same weights | across formats: weights reordered in conversion are not matched |
-| PyTorch `.bin` and other binaries (auto codec) | speed of deltas: their coder is pure NumPy (≈ 8 MB/s per core) |
+| PyTorch `.bin` and other binaries (auto codec) | speed of deltas: their coder is pure NumPy (≈ 8 MB/s per core); decoding has an optional C path, several times faster |
 
 → **[Scope](docs/scope.md)**
 
@@ -149,6 +149,9 @@ How to use it: [usage, "A window instead of commands"](docs/usage.md#a-window-in
 
 Each guide makes a portable copy: one folder with its own CPython 3.13, numpy and zstandard (pinned, hash-checked
 downloads) and the tools. Nothing is installed and no compiler is needed; agents can follow the steps as written.
+A C compiler is for one optional step only: `tools/ans16_native.c`, the ans16 decoder's inner loops, makes deltas
+several times faster to decode once built beside the tool (one command:
+[usage](docs/usage.md#optional-a-faster-ans16-decoder-in-c)). Without it everything works as it is.
 
 ## Protecting the archive / 防護與修復
 
@@ -166,6 +169,7 @@ without this tool: **[tools/ARCHIVE_FORMAT.md](tools/ARCHIVE_FORMAT.md)**.
 ```
 tools/llm_archive.py       the archiver (init / pack / list / verify / restore / cat / remove / rename / name / rebase / export)
 tools/llm_archive_gui.py   a small window (Tkinter): a pack as the list of its models, and the actions above
+tools/ans16_native.c       optional: the ans16 decoder's inner loops in C, source only; build it for speed, or leave it
 tools/ARCHIVE_FORMAT.md    format specification
 tools/compare_tensors.py   how well a fine-tune lines up with a base
 tools/test_*.py            self-tests (ans16 coder, formats, conversions)

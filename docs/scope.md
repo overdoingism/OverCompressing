@@ -86,11 +86,11 @@ Not supported yet:
 
 | item | value |
 |---|---|
-| Python | CPython 3.13, x86-64 (a portable copy brings its own: see the build guides), with numpy and zstandard: prebuilt wheels, no compiler |
+| Python | CPython 3.13, x86-64 (a portable copy brings its own: see the build guides), with numpy and zstandard: prebuilt wheels, no compiler (a C compiler only if you build the optional ans16 decoder, `tools/ans16_native.c`: [usage](usage.md#optional-a-faster-ans16-decoder-in-c)) |
 | OS | Windows 10/11 (tested end to end); Linux x86-64 with glibc 2.27 or later, what the pinned numpy wheel needs (build guide provided; checked by a downstream team) |
 | RAM | ≈ 12 GB committed at peak for a 7B delta with 16 ans16 worker processes, ≈ 2.5 GB without deltas; `OC_WORKERS` lowers it |
 | temporary disk | the base files a delta reads are restored to `OC_TMP` (default: system temp), e.g. one 3.7 GB shard per 7B shard; `rebase` also restores the file it re-packs there |
-| speed (8 cores) | pack 7B base ≈ 1.2 min, 7B Instruct delta ≈ 7 min; restore 7B base ≈ 34 s, 7B Instruct ≈ 2.7 min |
+| speed (8 cores) | pack 7B base ≈ 1.2 min, 7B Instruct delta ≈ 7 min; restore 7B base ≈ 34 s, 7B Instruct ≈ 2.7 min (deltas decode several times faster with the optional C decoder: measured on a 0.5B family, [benchmarks](benchmarks.md#reading-by-ranges-cli-08-qwen25-05b-family)) |
 | GPU | not used |
 
 ## What it is not

@@ -47,7 +47,7 @@ New-Item -ItemType Directory $out | Out-Null
 tar -xzf $py -C $out                     # its Python, in $out\python
 & "$out\python\python.exe" -I -m pip install --require-hashes --only-binary :all: --no-warn-script-location --disable-pip-version-check -r requirements-win_amd64.lock
 New-Item -ItemType Directory "$out\tools" | Out-Null
-Copy-Item tools\llm_archive.py, tools\llm_archive_gui.py, tools\ARCHIVE_FORMAT.md, tools\compare_tensors.py, tools\test_ans16.py, tools\test_formats.py "$out\tools"
+Copy-Item tools\llm_archive.py, tools\llm_archive_gui.py, tools\ans16_native.c, tools\ARCHIVE_FORMAT.md, tools\compare_tensors.py, tools\test_ans16.py, tools\test_formats.py "$out\tools"
 Copy-Item -Recurse docs "$out\docs"
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $out
 & "$out\python\python.exe" -I -c "import json, sys; sys.path.insert(0, 'tools'); import llm_archive as la; json.dump({n: la.build_of('tools/' + n) for n in ('llm_archive.py', 'llm_archive_gui.py')}, open(sys.argv[1], 'w'), indent=1)" "$out\tools\BUILD"
@@ -68,7 +68,7 @@ title and `--version` (a copy has no git to ask). To build without network, put 
 & "$out\python\python.exe" -I "$out\tools\test_formats.py" "$env:TEMP\oc-test"
 ```
 
-The first prints `OverCompressing CLI 0.7 (<date> <commit>), format 5`; both test suites end with `ALL PASSED` (the
+The first prints `OverCompressing CLI 0.8 (<date> <commit>), format 5`, then `ans16 decoder: NumPy`; both test suites end with `ALL PASSED` (the
 second takes several minutes).
 
 ## 6. Use it
@@ -90,6 +90,17 @@ Copy-Item -Recurse $out <pack_folder>\_kit
 `export` then puts it into the pack file too, and `_kit\OverCompressing.cmd` opens that pack. Keep it with every copy
 of the pack ([protection](protection.md)). From a pack file, extract `_kit/` with any ZIP tool (7-Zip opens it as it
 is; for Windows Explorer, rename a copy to `.zip`) and run it from there.
+
+**To decode deltas faster** (optional, and the one step that needs a C compiler), build the ans16 decoder's inner
+loops beside the tool; `--version` then says `ans16 decoder: C (ans16_native.dll)`, and the bytes restored are the same
+([usage](usage.md#optional-a-faster-ans16-decoder-in-c)). In an "x64 Native Tools Command Prompt" of Visual Studio
+(or with MinGW-w64: `gcc -O2 -shared -o ans16_native.dll ans16_native.c`), in the copy's `tools` folder:
+
+```bat
+cl /O2 /LD ans16_native.c /Fe:ans16_native.dll
+```
+
+Run both test suites again, and once more with `OC_NATIVE` set to `0`.
 
 **To work on the code**, run the checkout's own files with this Python
 (`& "$out\python\python.exe" -I tools\llm_archive.py ...`), and make a new copy for a new version.
@@ -144,7 +155,7 @@ New-Item -ItemType Directory $out | Out-Null
 tar -xzf $py -C $out                     # 它的 Python，在 $out\python
 & "$out\python\python.exe" -I -m pip install --require-hashes --only-binary :all: --no-warn-script-location --disable-pip-version-check -r requirements-win_amd64.lock
 New-Item -ItemType Directory "$out\tools" | Out-Null
-Copy-Item tools\llm_archive.py, tools\llm_archive_gui.py, tools\ARCHIVE_FORMAT.md, tools\compare_tensors.py, tools\test_ans16.py, tools\test_formats.py "$out\tools"
+Copy-Item tools\llm_archive.py, tools\llm_archive_gui.py, tools\ans16_native.c, tools\ARCHIVE_FORMAT.md, tools\compare_tensors.py, tools\test_ans16.py, tools\test_formats.py "$out\tools"
 Copy-Item -Recurse docs "$out\docs"
 Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $out
 & "$out\python\python.exe" -I -c "import json, sys; sys.path.insert(0, 'tools'); import llm_archive as la; json.dump({n: la.build_of('tools/' + n) for n in ('llm_archive.py', 'llm_archive_gui.py')}, open(sys.argv[1], 'w'), indent=1)" "$out\tools\BUILD"
@@ -164,7 +175,7 @@ pip 會把 numpy 與 zstandard 裝進可攜版自己的 Python（`$out\python\Li
 & "$out\python\python.exe" -I "$out\tools\test_formats.py" "$env:TEMP\oc-test"
 ```
 
-第一行會印出 `OverCompressing CLI 0.7 (<日期> <commit>), format 5`；兩個測試都必須以 `ALL PASSED` 結束（第二個需要幾分鐘）。
+第一行會印出 `OverCompressing CLI 0.8 (<日期> <commit>), format 5`，接著是 `ans16 decoder: NumPy`；兩個測試都必須以 `ALL PASSED` 結束（第二個需要幾分鐘）。
 
 ## 6. 使用
 
@@ -184,6 +195,17 @@ Copy-Item -Recurse $out <pack_folder>\_kit
 之後 `export` 也會把它放進 pack 檔，而 `_kit\OverCompressing.cmd` 會直接開啟那個 pack。每一份 pack 副本都要附上它
 （見[防護與修復](protection.md#防護與修復建議)）。若是 pack 檔，請用任何 ZIP 工具解出 `_kit/`（7-Zip 可直接開啟；Windows
 檔案總管則需把副本改名為 `.zip`），再從解出的資料夾執行。
+
+**要讓差異檔解碼更快**（選用，也是唯一需要 C 編譯器的步驟），在工具旁邊編譯 ans16 解碼器的內層迴圈；之後 `--version` 會顯示
+`ans16 decoder: C (ans16_native.dll)`，還原出的位元組完全相同（見[使用方式](usage.md#選用以-c-加速-ans16-解碼)）。
+在 Visual Studio 的「x64 Native Tools Command Prompt」裡（或用 MinGW-w64：`gcc -O2 -shared -o ans16_native.dll ans16_native.c`），
+於可攜版的 `tools` 資料夾執行：
+
+```bat
+cl /O2 /LD ans16_native.c /Fe:ans16_native.dll
+```
+
+編好後請再跑一次兩個測試，並把 `OC_NATIVE` 設為 `0` 各再跑一次。
 
 **要修改程式碼**時，用這份 Python 執行 checkout 裡的檔案（`& "$out\python\python.exe" -I tools\llm_archive.py ...`）；
 新版本請重新做一份可攜版。

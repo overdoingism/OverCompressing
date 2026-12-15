@@ -35,6 +35,10 @@ is a terminal) reports on stderr, about once a second, how far the current step 
 Damage is detected (SHA-256 / CRC) but not repaired here; see docs/protection.md.
 ans16 deltas restore their base into a temporary file, and rebase the file it re-packs: OC_TMP picks their folder
 (default: the system temp folder). OC_WORKERS caps the worker processes used by ans16 (default: one per CPU).
+
+cat writes a file, or a range of its bytes, to standard output without restoring it anywhere; open_model() gives a
+Python program the same (docs/usage.md). ans16 is decoded by NumPy, or several times faster by the library built
+from ans16_native.c if it lies beside this file (optional; the bytes are the same; OC_NATIVE=0 turns it off).
 """
 
 import argparse

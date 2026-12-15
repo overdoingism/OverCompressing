@@ -217,7 +217,7 @@ core left idle and gives way to what you are doing meanwhile. Delta bases are al
 `rebase` and the other options are on the command line only. The window's text is English and symbols, whatever the system language; where its Tk has no Xft (a portable copy on Linux), it cannot draw those symbols, so the text is plain ASCII there.
 Started from a portable copy kept in a pack folder as `_kit` (see Portable copy), it opens that pack. Its title shows its own version and that of `llm_archive.py`, each
 with its build (the date and commit the file was last changed in; `edited` if it differs from that commit), e.g.
-`OverCompressing GUI 0.7 (2026-11-01 1a2b3c4) · CLI 0.7 (2026-11-01 1a2b3c4)`: give both when reporting a problem.
+`OverCompressing GUI 0.7 (2026-11-01 1a2b3c4) · CLI 0.8 (2026-12-16 5d6e7f8)`: give both when reporting a problem.
 `llm_archive.py --version` prints the second.
 
 ## 1. `pack` — compress folders into a pack
@@ -933,7 +933,7 @@ pack 檔）會開成**模型清單**：列出每個模型的打包時間、檔�
 視窗會顯示提示，因為此時百分比會停住好幾分鐘。執行的優先權是「低於標準」（Linux 上為
 `nice` 10）：閒置的核心都會用上，你同時在用電腦時則讓給你的程式。差異基底一律自動選擇；`--base`、`rebase`
 等其他選項只能用命令列。介面文字只有英文與符號，與系統語系無關；Tk 沒有 Xft 的環境（Linux 的可攜版）畫不出這些符號，所以那裡的文字全用 ASCII。從放在 pack 資料夾裡的可攜版（`_kit`，見「可攜版」）啟動時，會直接開啟那個 pack。視窗標題會顯示它自己和 `llm_archive.py` 的版本，各附 build（該檔案最後一次變更的
-commit 日期與編號；與該 commit 不同時加註 `edited`），例如 `OverCompressing GUI 0.7 (2026-11-01 1a2b3c4) · CLI 0.7 (2026-11-01 1a2b3c4)`。
+commit 日期與編號；與該 commit 不同時加註 `edited`），例如 `OverCompressing GUI 0.7 (2026-11-01 1a2b3c4) · CLI 0.8 (2026-12-16 5d6e7f8)`。
 回報問題時請附上這兩個版本。`llm_archive.py --version` 會印出後者。
 
 ## 1. `pack`：把資料夾打包進 pack
